@@ -255,3 +255,8 @@ kbd { border: 1px solid #666; border-radius: 3px; padding: 0 3px; font: 9px Cons
 .programming-criteria li.passed { color: var(--green); }
 .programming-criteria li.failed { color: var(--red); }
 .lesson-assessment p { margin: 0; }
+.lesson-assessment h3 { margin: 14px 0 6px; font-size: 14px; }
+.attempt-history { margin: 0; padding-left: 20px; font-size: 13px; }
+.attempt-history li { margin: 3px 0; }
+.attempt-history .passed { color: var(--green); }
+.attempt-history .failed { color: var(--red); }
