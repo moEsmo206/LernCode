@@ -1,0 +1,4 @@
+{
+  "code_dir": "../Code",
+  "ollama_model": "qwen2.5-coder:7b"
+}

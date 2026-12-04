@@ -1,0 +1,408 @@
+(() => {
+  const $ = (selector) => document.querySelector(selector);
+  const setupView = $("#setup-view");
+  const learningView = $("#learning-view");
+  const explorerView = $(".workspace");
+  const topicInput = $("#topic-input");
+  const sourceInput = $("#source-path");
+  const modeInput = $("#learning-mode");
+  const setupStatus = $("#setup-status");
+  const dialog = $("#end-session-dialog");
+  const queryTopic = new URLSearchParams(window.location.search).get("topic");
+  let content = null;
+  let currentLesson = 0;
+  let completedLessons = [];
+  let answers = {};
+  let feedback = {};
+  let animationTimer = null;
+  let animationIndex = 0;
+  let animationPlaying = true;
+  let saveTimer = null;
+
+  async function api(url, options = {}) {
+    const response = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `Anfrage fehlgeschlagen (${response.status})`);
+    return data;
+  }
+
+  function showSetup(message = "", isError = false) {
+    setupView.classList.remove("hidden");
+    learningView.classList.add("hidden");
+    explorerView.classList.add("hidden");
+    setupStatus.textContent = message;
+    setupStatus.className = isError ? "error-text" : "muted";
+  }
+
+  async function loadSettings() {
+    try {
+      const data = await api("/api/start-config");
+      renderSourceFolders(data.source_folders, data.settings.source_path);
+      topicInput.value = data.settings.topic;
+      modeInput.value = data.settings.learning_mode;
+      renderSavedTopics(data.topics);
+    } catch (error) {
+      showSetup(error.message, true);
+    }
+  }
+
+  function renderSourceFolders(folders, selectedPath) {
+    sourceInput.replaceChildren();
+    for (const folder of folders) {
+      const option = document.createElement("option");
+      option.value = folder.path;
+      option.textContent = folder.label;
+      sourceInput.append(option);
+    }
+    if (!folders.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = "Keine Projektordner in Code/ gefunden";
+      sourceInput.append(option);
+      sourceInput.disabled = true;
+      return;
+    }
+    sourceInput.disabled = false;
+    sourceInput.value = folders.some((folder) => folder.path === selectedPath)
+      ? selectedPath
+      : folders[0].path;
+  }
+
+  function renderSavedTopics(topics) {
+    const container = $("#saved-topics-list");
+    container.replaceChildren();
+    if (!topics.length) {
+      container.innerHTML = '<span class="muted">Noch keine Themen gespeichert.</span>';
+      return;
+    }
+    for (const item of topics) {
+      const row = document.createElement("div");
+      row.className = "saved-topic";
+      const text = document.createElement("div");
+      const title = document.createElement("span");
+      title.className = "saved-topic-title";
+      title.textContent = item.topic;
+      const info = document.createElement("span");
+      info.className = "saved-topic-info";
+      info.textContent = `${item.mode === "theory" ? "Theorie" : "Code"} · ${item.completed}/${item.lesson_count} Lektionen abgeschlossen`;
+      text.append(title, info);
+      const open = document.createElement("button");
+      open.className = "secondary-button";
+      open.textContent = "Öffnen";
+      open.addEventListener("click", () => openTopic(item.topic));
+      row.append(text, open);
+      container.append(row);
+    }
+  }
+
+  async function saveSettings() {
+    const settings = {
+      source_path: sourceInput.value.trim(),
+      topic: topicInput.value.trim(),
+      learning_mode: modeInput.value,
+    };
+    const saved = await api("/api/start-config", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    });
+    topicInput.value = saved.topic;
+    sourceInput.value = saved.source_path;
+    setupStatus.textContent = "Einstellungen lokal in start.json gespeichert.";
+    setupStatus.className = "success-text";
+  }
+
+  async function generateAndOpen(event) {
+    if (event) event.preventDefault();
+    const button = $("#generate-learning");
+    button.disabled = true;
+    setupStatus.textContent = "Einstellungen werden gespeichert …";
+    setupStatus.className = "muted";
+    try {
+      await saveSettings();
+      setupStatus.textContent = "Lerninhalt wird lokal generiert oder aus dem gespeicherten Kurs geladen …";
+      const result = await api("/api/learning/generate", {
+        method: "POST",
+        body: JSON.stringify({ topic: topicInput.value.trim() }),
+      });
+      await showLearning(result.content);
+      await loadSettings();
+    } catch (error) {
+      showSetup(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function openTopic(topic) {
+    setupStatus.textContent = `„${topic}“ wird geöffnet …`;
+    setupStatus.className = "muted";
+    try {
+      const result = await api("/api/learning/generate", {
+        method: "POST",
+        body: JSON.stringify({ topic }),
+      });
+      topicInput.value = topic;
+      await showLearning(result.content);
+    } catch (error) {
+      showSetup(error.message, true);
+    }
+  }
+
+  async function showLearning(learning) {
+    content = learning;
+    const saved = learning.progress || {};
+    currentLesson = Math.min(saved.current_lesson || 0, learning.lessons.length - 1);
+    completedLessons = saved.completed_lessons || [];
+    answers = saved.answers || {};
+    feedback = saved.feedback || {};
+    topicInput.value = learning.topic;
+    window.dispatchEvent(new CustomEvent("learning-topic-selected", { detail: learning.topic }));
+    setupView.classList.add("hidden");
+    explorerView.classList.add("hidden");
+    learningView.classList.remove("hidden");
+    $("#go-learning").disabled = false;
+    $("#learning-topic-title").textContent = learning.topic;
+    $("#learning-meta").textContent = `${learning.mode === "theory" ? "Theorie" : "Code"} · ${learning.lessons.length} Lektionen`;
+    renderLessonList();
+    renderLesson();
+  }
+
+  function renderLessonList() {
+    const list = $("#lesson-list");
+    list.replaceChildren();
+    for (const [index, lesson] of content.lessons.entries()) {
+      const button = document.createElement("button");
+      button.className = "lesson-list-item";
+      if (index === currentLesson) button.classList.add("active");
+      if (completedLessons.includes(index)) button.classList.add("completed");
+      const bullet = document.createElement("span");
+      bullet.className = "lesson-bullet";
+      bullet.textContent = completedLessons.includes(index) ? "✓" : `${index + 1}.`;
+      const title = document.createElement("span");
+      title.textContent = lesson.title;
+      button.append(bullet, title);
+      button.addEventListener("click", () => selectLesson(index));
+      list.append(button);
+    }
+    const count = content.lessons.length;
+    const percent = count ? Math.round((completedLessons.length / count) * 100) : 0;
+    $("#lesson-progress-bar").style.width = `${percent}%`;
+    $("#lesson-progress-label").textContent = `${completedLessons.length} von ${count} Lektionen verstanden`;
+  }
+
+  function renderAnimation(steps) {
+    if (animationTimer) window.clearInterval(animationTimer);
+    const stage = $("#animation-stage");
+    stage.replaceChildren();
+    animationIndex = 0;
+    const visibleSteps = steps.length ? steps.slice(0, 5) : ["Begriff", "Zusammenhang", "Anwendung"];
+    visibleSteps.forEach((step, index) => {
+      if (index) {
+        const arrow = document.createElement("span");
+        arrow.className = "animation-arrow";
+        arrow.textContent = "→";
+        stage.append(arrow);
+      }
+      const block = document.createElement("div");
+      block.className = "animation-step";
+      block.textContent = step;
+      stage.append(block);
+    });
+    const blocks = [...stage.querySelectorAll(".animation-step")];
+    const update = () => {
+      blocks.forEach((block, index) => block.classList.toggle("active", index === animationIndex));
+      $("#animation-caption").textContent = visibleSteps[animationIndex];
+      animationIndex = (animationIndex + 1) % blocks.length;
+    };
+    update();
+    animationTimer = window.setInterval(() => {
+      if (animationPlaying) update();
+    }, 1900);
+  }
+
+  function renderLesson() {
+    if (!content || !content.lessons.length) return;
+    const lesson = content.lessons[currentLesson];
+    $("#lesson-counter").textContent = `LEKTION ${currentLesson + 1} / ${content.lessons.length}`;
+    $("#lesson-title").textContent = lesson.title;
+    $("#lesson-summary").textContent = lesson.summary;
+    $("#lesson-explanation").textContent = lesson.content;
+    $("#lesson-example").textContent = lesson.example || "Für diese Lektion gibt es kein separates Codebeispiel.";
+    $("#lesson-exercise").textContent = lesson.exercise || lesson.quiz || "Erkläre die wichtigsten Punkte dieser Lektion mit eigenen Worten.";
+    $("#lesson-answer").value = answers[String(currentLesson)] || "";
+    $("#answer-feedback").textContent = feedback[String(currentLesson)] || "";
+    $("#answer-feedback").classList.toggle("hidden", !feedback[String(currentLesson)]);
+    $("#answer-status").textContent = "";
+    $("#previous-lesson").disabled = currentLesson === 0;
+    $("#next-lesson").textContent = currentLesson === content.lessons.length - 1 ? "Fertig" : "Weiter →";
+    $("#lesson-finish").textContent = completedLessons.includes(currentLesson) ? "Als offen markieren" : "Als verstanden markieren";
+    $("#animation-panel").classList.toggle("hidden", content.mode !== "theory");
+    renderAnimation(lesson.animation_steps || []);
+    renderLessonList();
+  }
+
+  async function persistProgress() {
+    if (!content) return;
+    const answer = $("#lesson-answer").value;
+    answers[String(currentLesson)] = answer;
+    try {
+      await api("/api/learning/progress", {
+        method: "PUT",
+        body: JSON.stringify({
+          topic: content.topic,
+          current_lesson: currentLesson,
+          completed_lessons: completedLessons,
+          answer,
+        }),
+      });
+      $("#answer-status").textContent = "Lokal gespeichert";
+      $("#answer-status").className = "success-text";
+    } catch (error) {
+      $("#answer-status").textContent = error.message;
+      $("#answer-status").className = "error-text";
+    }
+  }
+
+  function queueProgressSave() {
+    answers[String(currentLesson)] = $("#lesson-answer").value;
+    if (saveTimer) window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(persistProgress, 500);
+  }
+
+  async function selectLesson(index) {
+    if (index === currentLesson || index < 0 || index >= content.lessons.length) return;
+    if (saveTimer) window.clearTimeout(saveTimer);
+    await persistProgress();
+    currentLesson = index;
+    await persistProgress();
+    renderLesson();
+  }
+
+  async function toggleCompleted() {
+    if (completedLessons.includes(currentLesson)) {
+      completedLessons = completedLessons.filter((item) => item !== currentLesson);
+    } else {
+      completedLessons.push(currentLesson);
+    }
+    await persistProgress();
+    renderLesson();
+  }
+
+  async function checkAnswer() {
+    const answer = $("#lesson-answer").value.trim();
+    if (!answer) {
+      $("#answer-status").textContent = "Schreibe zuerst eine Antwort oder Erklärung.";
+      $("#answer-status").className = "error-text";
+      return;
+    }
+    const button = $("#check-answer");
+    button.disabled = true;
+    $("#answer-status").textContent = "Tutor prüft deine Antwort …";
+    try {
+      const result = await api("/api/learning/check", {
+        method: "POST",
+        body: JSON.stringify({ topic: content.topic, lesson_index: currentLesson, answer }),
+      });
+      answers[String(currentLesson)] = answer;
+      feedback[String(currentLesson)] = result.feedback;
+      $("#answer-feedback").textContent = result.feedback;
+      $("#answer-feedback").classList.remove("hidden");
+      $("#answer-status").textContent = "Antwort und Rückmeldung lokal gespeichert.";
+      $("#answer-status").className = "success-text";
+      await persistProgress();
+    } catch (error) {
+      $("#answer-status").textContent = error.message;
+      $("#answer-status").className = "error-text";
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function finishSession(event) {
+    event.preventDefault();
+    if (event.submitter && event.submitter.value === "cancel") {
+      dialog.close();
+      return;
+    }
+    const choice = $("#end-session-choice").value;
+    if (choice === "save") await persistProgress();
+    try {
+      await api("/api/session/close", {
+        method: "POST",
+        body: JSON.stringify({ save_progress: choice === "save" }),
+      });
+      dialog.close();
+      if (window.opener) {
+        window.close();
+      } else {
+        showSetup("Sitzung beendet. Du kannst den lokalen Server jetzt mit Ctrl+C stoppen.");
+      }
+    } catch (error) {
+      setupStatus.textContent = error.message;
+      setupStatus.className = "error-text";
+      dialog.close();
+    }
+  }
+
+  $("#start-config-form").addEventListener("submit", generateAndOpen);
+  $("#save-settings").addEventListener("click", async () => {
+    try {
+      await saveSettings();
+      await loadSettings();
+    } catch (error) {
+      setupStatus.textContent = error.message;
+      setupStatus.className = "error-text";
+    }
+  });
+  $("#go-start").addEventListener("click", async () => {
+    if (content) await persistProgress();
+    showSetup();
+  });
+  $("#go-learning").addEventListener("click", () => {
+    if (!content) return;
+    setupView.classList.add("hidden");
+    explorerView.classList.add("hidden");
+    learningView.classList.remove("hidden");
+  });
+  $("#go-explorer").addEventListener("click", async () => {
+    if (content) await persistProgress();
+    setupView.classList.add("hidden");
+    learningView.classList.add("hidden");
+    explorerView.classList.remove("hidden");
+  });
+  $("#end-session").addEventListener("click", () => dialog.showModal());
+  dialog.querySelector("form").addEventListener("submit", finishSession);
+  $("#lesson-answer").addEventListener("input", queueProgressSave);
+  $("#lesson-finish").addEventListener("click", toggleCompleted);
+  $("#check-answer").addEventListener("click", checkAnswer);
+  $("#previous-lesson").addEventListener("click", () => selectLesson(currentLesson - 1));
+  $("#next-lesson").addEventListener("click", () => {
+    if (currentLesson < content.lessons.length - 1) selectLesson(currentLesson + 1);
+    else toggleCompleted();
+  });
+  $("#toggle-animation").addEventListener("click", (event) => {
+    animationPlaying = !animationPlaying;
+    event.currentTarget.textContent = animationPlaying ? "Animation pausieren" : "Animation abspielen";
+  });
+  window.addEventListener("learning-topic-selected", () => {
+    $("#go-learning").disabled = false;
+  });
+  window.addEventListener("pagehide", () => {
+    if (!content) return;
+    const body = JSON.stringify({
+      topic: content.topic,
+      current_lesson: currentLesson,
+      completed_lessons: completedLessons,
+      answer: $("#lesson-answer").value,
+    });
+    navigator.sendBeacon("/api/learning/progress", new Blob([body], { type: "application/json" }));
+  });
+
+  loadSettings().then(() => {
+    if (queryTopic) openTopic(queryTopic);
+    else showSetup();
+  });
+})();

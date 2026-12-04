@@ -1,0 +1,72 @@
+{
+  "topic": "Creative",
+  "mode": "code",
+  "source_path": "Code/creative-coding-master",
+  "generated_at": "2026-12-04T09:21:40+01:00",
+  "lessons": [
+    {
+      "title": "Processing: Variablen und Datentypen",
+      "summary": "Eine erkannte Variablendeklaration zeigt einen Namen und seinen Datentyp.",
+      "content": "Der Datentyp beschreibt, welche Art von Wert eine Variable speichern kann. Der Name wird im Code verwendet, um auf diesen Wert zuzugreifen.",
+      "example": "color c = color(100, random(180, 255), random(180, 255), random(15, 150));\nfloat circleSize = 20;\nfor (int x = 0; x < width; x += circleSize) {\nfor (int y = -47; y < height; y += circleSize) {\nfinal int invaderPixels = 7;\nvoid drawInvaderPixel(int column, int row) {\nint pixelSize = width / invaderPixels;\ncolor transparent = color(0, 0, 0, 0);\nint symmetricColumnCount = invaderPixels / 2;\nfor (int row = 0; row < invaderPixels; row++) {",
+      "exercise": "Ergänze in einer eigenen Skizze eine Variable mit passendem Datentyp und verwende sie.",
+      "quiz": "Wofür steht der Datentyp einer Variable?",
+      "animation_steps": []
+    },
+    {
+      "title": "Processing: setup()",
+      "summary": "In den Quelldateien wurde eine Definition von setup() erkannt.",
+      "content": "Processing ruft setup() einmal zu Beginn des Programms auf. Dort werden häufig Anfangswerte und die Zeichenfläche eingerichtet.",
+      "example": "void setup() {",
+      "exercise": "Ergänze in einer eigenen Skizze eine setup()-Funktion, die eine Zeichenfläche vorbereitet.",
+      "quiz": "Wann wird setup() von Processing aufgerufen?",
+      "animation_steps": []
+    },
+    {
+      "title": "Processing: draw()",
+      "summary": "In den Quelldateien wurde eine Definition von draw() erkannt.",
+      "content": "Processing ruft draw() wiederholt auf. Befehle in dieser Funktion können dadurch eine fortlaufende Darstellung erzeugen.",
+      "example": "void draw() {",
+      "exercise": "Füge in einer eigenen Skizze eine einfache Zeichenanweisung in draw() ein.",
+      "quiz": "Wodurch unterscheidet sich draw() vom einmaligen setup()-Aufruf?",
+      "animation_steps": []
+    },
+    {
+      "title": "Processing: Eigene Funktionen",
+      "summary": "Mindestens eine Funktionsdefinition wurde im Quelltext erkannt.",
+      "content": "Eine Funktion bündelt Anweisungen unter einem Namen. Sie kann an mehreren Stellen aufgerufen werden und bei Bedarf Werte entgegennehmen oder zurückgeben.",
+      "example": "color rndColor() {\ncolor chooseRandomColor(color[] colors) {\nvoid drawInvaderPixel(int column, int row) {\ncolor rndColor() {  //<>//\ncolor random(color[] colors) {\nPImage createInvader(int invaderPixels) {",
+      "exercise": "Schreibe eine eigene Funktion mit einem passenden Namen und rufe sie auf.",
+      "quiz": "Welchen Vorteil hat es, wiederkehrende Anweisungen in eine Funktion auszulagern?",
+      "animation_steps": []
+    },
+    {
+      "title": "Processing: Bedingungen",
+      "summary": "Im Quelltext wurde mindestens eine if- oder else-Bedingung erkannt.",
+      "content": "Eine if-Bedingung führt Anweisungen abhängig davon aus, ob ein Ausdruck wahr ist. Ein erkanntes else kennzeichnet einen alternativen Zweig.",
+      "example": "if (0 != invaderPixels % 2) {",
+      "exercise": "Ergänze in einer eigenen Skizze eine if-Bedingung und prüfe einen Wert.",
+      "quiz": "Wann wird der Anweisungsblock einer if-Bedingung ausgeführt?",
+      "animation_steps": []
+    },
+    {
+      "title": "Processing: for-Schleifen",
+      "summary": "Im Quelltext wurde eine for-Schleife erkannt.",
+      "content": "Eine klassische for-Schleife wiederholt einen Anweisungsblock. Ihre Kopfzeile enthält typischerweise einen Startwert, eine Fortsetzungsbedingung und eine Aktualisierung.",
+      "example": "for (int x = 0; x < width; x += circleSize) {\nfor (int y = -47; y < height; y += circleSize) {\nfor (int row = 0; row < invaderPixels; row++) {\nfor (int column = 0; column < symmetricColumnCount; column++) {\nfor (int x = borderSize; x < width; x += cellSize) {",
+      "exercise": "Verwende eine klassische for-Schleife mit Laufvariable, um mehrere Formen zu zeichnen.",
+      "quiz": "Welche drei Teile enthält typischerweise der Kopf einer klassischen for-Schleife?",
+      "animation_steps": []
+    },
+    {
+      "title": "Processing: Arrays",
+      "summary": "Im Quelltext wurde eine Array-Deklaration erkannt.",
+      "content": "Ein Array speichert mehrere Werte desselben deklarierten Typs unter einem Namen. Einzelne Elemente werden über ihren Index angesprochen.",
+      "example": "color chooseRandomColor(color[] colors) {\ncolor[] colors = { rndColor(), rndColor(), rndColor(), color(0), color(0), color(0) };\ncolor random(color[] colors) {\ncolor[] colors = { rndColor(), rndColor(), rndColor(), transparent, transparent, transparent };",
+      "exercise": "Lege in einer eigenen Skizze ein kleines Array an und lies ein Element über seinen Index aus.",
+      "quiz": "Wie greifst du in Java auf ein einzelnes Array-Element zu?",
+      "animation_steps": []
+    }
+  ],
+  "model": "Regelbasiert · offline"
+}

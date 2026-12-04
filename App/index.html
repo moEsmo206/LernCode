@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lokale Code-Lernplattform</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><img class="brand-logo" src="/logo" alt="LocalCode Academy"></div>
+    <div id="global-message" class="global-message" role="status"></div>
+    <div class="top-actions">
+      <button id="go-start" class="nav-button">Start / Thema</button>
+      <button id="go-learning" class="nav-button" disabled>Lerninhalt</button>
+      <button id="go-explorer" class="nav-button">Datei-Explorer</button>
+      <button id="end-session" class="secondary-button">Sitzung beenden</button>
+      <button id="refresh-button" class="icon-button" title="Projekte neu laden" aria-label="Projekte neu laden">⟳</button>
+      <span class="local-badge"><span class="live-dot"></span>Nur lokal</span>
+    </div>
+  </header>
+
+  <main id="setup-view" class="setup-view">
+    <section class="setup-card">
+      <p class="eyebrow">LOKALE LERNSESSION</p>
+      <h1>Start &amp; Thema</h1>
+      <p class="setup-description">Lege einmalig den Quellordner und das Thema fest. Die Einstellungen werden lokal in <code>start.json</code> gespeichert.</p>
+      <form id="start-config-form">
+        <label>Pfad zum Lernordner
+          <select id="source-path" name="source_path" required>
+            <option value="">Ordner wird geladen …</option>
+          </select>
+          <small>Wähle einen direkten Unterordner aus Code/.</small>
+        </label>
+        <div class="setup-row">
+          <label>Thema
+            <input id="topic-input" name="topic" type="text" required maxlength="120" placeholder="z. B. Python Grundlagen">
+          </label>
+          <label>Lernart
+            <select id="learning-mode" name="learning_mode">
+              <option value="code">Code verstehen</option>
+              <option value="theory">Theorie lernen</option>
+            </select>
+          </label>
+        </div>
+        <div class="setup-actions">
+          <button id="save-settings" class="secondary-button" type="button">Einstellungen speichern</button>
+          <button id="generate-learning" class="primary-button" type="submit">Lerninhalt generieren / öffnen</button>
+          <span id="setup-status" class="muted" role="status"></span>
+        </div>
+      </form>
+    </section>
+    <section class="saved-topics">
+      <div class="section-title"><div><p class="eyebrow">RESULT/</p><h2>Gespeicherte Themen</h2></div><span class="muted">Generierter Inhalt wird wiederverwendet.</span></div>
+      <div id="saved-topics-list" class="saved-topics-list"><span class="muted">Noch keine Themen gespeichert.</span></div>
+    </section>
+  </main>
+
+  <main id="learning-view" class="learning-view hidden">
+    <aside class="lesson-sidebar">
+      <div class="lesson-course-heading"><p class="eyebrow">THEMA</p><h1 id="learning-topic-title"></h1><p id="learning-meta" class="muted"></p></div>
+      <div id="lesson-list" class="lesson-list"></div>
+      <div class="lesson-progress"><div class="progress-track"><span id="lesson-progress-bar"></span></div><span id="lesson-progress-label" class="muted"></span></div>
+    </aside>
+    <article class="lesson-content">
+      <div class="lesson-toolbar"><span id="lesson-counter" class="eyebrow"></span><button id="lesson-finish" class="secondary-button">Als verstanden markieren</button></div>
+      <h1 id="lesson-title"></h1>
+      <p id="lesson-summary" class="lesson-summary"></p>
+      <div id="lesson-explanation" class="lesson-markdown"></div>
+      <section id="animation-panel" class="animation-panel">
+        <div class="section-title"><div><p class="eyebrow">VISUELLE ERKLÄRUNG</p><h2>Schritt für Schritt</h2></div><button id="toggle-animation" class="secondary-button">Animation pausieren</button></div>
+        <div id="animation-stage" class="animation-stage" aria-live="polite"></div>
+        <div id="animation-caption" class="animation-caption"></div>
+      </section>
+      <section class="lesson-example">
+        <h2>Beispiel</h2><pre id="lesson-example"></pre>
+      </section>
+      <section class="lesson-practice">
+        <h2>Selbst ausprobieren</h2>
+        <p id="lesson-exercise"></p>
+        <textarea id="lesson-answer" rows="5" placeholder="Deine Antwort oder Notizen – werden automatisch lokal gespeichert."></textarea>
+        <div class="practice-actions"><button id="check-answer" class="primary-button">Antwort mit Tutor besprechen</button><span id="answer-status" class="muted"></span></div>
+        <div id="answer-feedback" class="answer-feedback hidden"></div>
+      </section>
+      <div class="lesson-navigation"><button id="previous-lesson" class="secondary-button">← Zurück</button><button id="next-lesson" class="primary-button">Weiter →</button></div>
+    </article>
+  </main>
+
+  <main class="workspace hidden">
+    <aside class="panel sidebar">
+      <div class="panel-heading">
+        <div><p class="eyebrow">WORKSPACE</p><h1>Meine Projekte</h1></div>
+        <button id="collapse-sidebar" class="icon-button" title="Seitenleiste einklappen">‹</button>
+      </div>
+      <div id="project-list" class="project-list"><p class="muted empty">Lade Projekte …</p></div>
+      <div class="sidebar-footer">
+        <span class="folder-icon">▣</span>
+        <span>Quelle</span>
+        <code>Code/</code>
+      </div>
+    </aside>
+
+    <section class="panel editor-panel">
+      <div class="editor-toolbar">
+        <div id="breadcrumb" class="breadcrumb"><span>Wähle eine Datei aus</span></div>
+        <label class="status-control">Lernstatus
+          <select id="status-select" disabled>
+            <option value="offen">Offen</option>
+            <option value="in_arbeit">In Bearbeitung</option>
+            <option value="abgeschlossen">Verstanden</option>
+          </select>
+        </label>
+      </div>
+      <div id="file-summary" class="file-summary">
+        <div class="welcome-card">
+          <div class="welcome-icon">⌘</div>
+          <h2>Dein lokaler Lernbereich</h2>
+          <p>Wähle links ein Projekt und eine Datei. Code, Fortschritt und Notizen bleiben auf diesem Rechner.</p>
+          <div class="welcome-steps">
+            <span><b>1</b> Datei wählen</span><span><b>2</b> Verstehen</span><span><b>3</b> Ausprobieren</span>
+          </div>
+        </div>
+      </div>
+      <div id="code-container" class="code-container hidden">
+        <div class="code-meta"><span id="file-label"></span><span id="line-count"></span></div>
+        <pre class="code-view"><code id="code-view" aria-label="Quellcode"></code></pre>
+      </div>
+      <section id="html-preview-section" class="preview-section hidden">
+        <div class="section-title"><h3>HTML/CSS-Live-Vorschau</h3><span class="muted">isoliert im iframe</span></div>
+        <iframe id="html-preview" sandbox="allow-scripts" title="HTML-Live-Vorschau"></iframe>
+      </section>
+      <section id="notes-section" class="notes-section hidden">
+        <div class="section-title"><div><p class="eyebrow">PERSÖNLICH</p><h3>Markierung &amp; Notiz</h3></div><span class="muted">Text im Code markieren oder Datei-Notiz erstellen</span></div>
+        <div class="selection-preview" id="selection-preview">Noch kein Code markiert.</div>
+        <textarea id="note-comment" rows="3" placeholder="Was möchtest du dir dazu merken?"></textarea>
+        <div class="note-actions"><button id="save-note" class="secondary-button" disabled>Markierung speichern <kbd>Ctrl</kbd>+<kbd>S</kbd></button><span id="note-status" class="muted"></span></div>
+        <div class="notes-history"><h4>Gespeicherte Markierungen</h4><div id="notes-list" class="muted">Noch keine Notizen.</div></div>
+      </section>
+    </section>
+
+    <aside class="panel tutor-panel">
+      <div class="panel-heading tutor-heading">
+        <div><p class="eyebrow">KI-TUTOR · OLLAMA</p><h2>Lernwerkstatt</h2></div>
+        <button id="collapse-tutor" class="icon-button" title="Lernwerkstatt einklappen">›</button>
+      </div>
+      <div id="tutor-content" class="tutor-content">
+        <p class="muted tutor-intro">Wähle eine Datei, um Erklärungen, Verständnisfragen und passende Challenges zu erhalten.</p>
+        <div id="tutor-actions" class="tutor-actions hidden">
+          <button data-mode="explain" class="mode-button"><span class="mode-icon">☷</span><span><b>Erklären</b><small>Aufbau &amp; Datenfluss</small></span><span class="chevron">›</span></button>
+          <button data-mode="questions" class="mode-button"><span class="mode-icon">?</span><span><b>Fragen</b><small>Wissen selbst prüfen</small></span><span class="chevron">›</span></button>
+          <button data-mode="challenge" class="mode-button"><span class="mode-icon">⌘</span><span><b>Challenge</b><small>Passende Übungsaufgabe</small></span><span class="chevron">›</span></button>
+        </div>
+        <section id="last-result-section" class="last-result hidden">
+          <div class="result-heading"><h3>Letztes Ergebnis</h3><span id="result-time" class="muted"></span></div>
+          <div id="last-result" class="markdown-content"></div>
+        </section>
+        <section id="challenge-section" class="challenge-section hidden">
+          <div class="section-title"><h3>Dein Lösungsbereich</h3><span class="muted">lokaler Testlauf</span></div>
+          <textarea id="challenge-code" spellcheck="false" aria-label="Challenge-Lösung" placeholder="Schreibe hier deinen Lösungscode …"></textarea>
+          <div class="run-actions">
+            <button id="run-code" class="secondary-button">▶ Code ausführen</button>
+            <button id="send-review" class="primary-button">An Tutor senden</button>
+          </div>
+          <div class="terminal-heading"><span>TERMINAL-OUTPUT</span><span id="run-status"></span></div>
+          <pre id="terminal-output" class="terminal-output">Noch kein lokaler Test ausgeführt.</pre>
+        </section>
+        <section id="chat-section" class="chat-section hidden">
+          <div class="section-title"><h3>Bisherige Rückfragen</h3></div>
+          <div id="qa-history" class="qa-history"><span class="muted">Noch kein Verlauf.</span></div>
+          <div class="section-title chat-question-title"><h3>Rückfrage</h3></div>
+          <textarea id="chat-message" rows="2" placeholder="Frage etwas zu dieser Datei …"></textarea>
+          <button id="send-chat" class="secondary-button">Frage senden</button>
+        </section>
+      </div>
+      <div id="preview-modal" class="preview-modal hidden"></div>
+    </aside>
+  </main>
+  <dialog id="end-session-dialog" class="end-session-dialog">
+    <form method="dialog">
+      <p class="eyebrow">LERNSESSION</p>
+      <h2>Sitzung beenden?</h2>
+      <p>Der Lernfortschritt wird während des Lernens lokal gespeichert.</p>
+      <label>Beim Beenden
+        <select id="end-session-choice">
+          <option value="save">Fortschritt speichern und schließen</option>
+          <option value="close">Schließen (bisher gespeicherter Stand bleibt)</option>
+        </select>
+      </label>
+      <div class="dialog-actions">
+        <button class="secondary-button" value="cancel">Weiterlernen</button>
+        <button id="confirm-end-session" class="primary-button" value="end">Sitzung beenden</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="/app.js"></script>
+  <script src="/learning.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+/Code/**
+!/Code/README.md
+/Result/**
+!/Result/README.md
+/Markiert/**
+!/Markiert/README.md
+/lerninhaltGen/**
+!/lerninhaltGen/README.md
+!/lerninhaltGen/creative-coding-master_Creative_2026-12-04_09-21-40/
+!/lerninhaltGen/creative-coding-master_Creative_2026-12-04_09-21-40/learning_content.json
