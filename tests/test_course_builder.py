@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from App.course_builder import (
+    GENERATOR_VERSION,
     MAX_SOURCE_CHARS,
     MAX_SOURCE_FILES,
     SourceFile,
@@ -231,6 +232,20 @@ class JavaScriptConceptDetectionTests(unittest.TestCase):
         self.assertEqual(concepts["for_each_loops"], ["for (const item of items) {}"])
 
 
+LESSON_FIELDS = {
+    "task_id", "title", "summary", "content", "example", "exercise", "quiz",
+    "animation_steps", "sections", "knowledge_test", "programming_tasks",
+}
+
+
+def section(lesson, title):
+    return next(item for item in lesson["sections"] if item["title"] == title)
+
+
+def recognized_concepts(lesson):
+    return section(lesson, "Erkannte Konzepte")["content"]
+
+
 class CourseBuilderTests(unittest.TestCase):
     def test_course_has_expected_metadata_json_and_lesson_fields(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -245,27 +260,26 @@ class CourseBuilderTests(unittest.TestCase):
 
         self.assertEqual(
             set(restored),
-            {"topic", "mode", "source_path", "generated_at", "lessons"},
+            {
+                "topic", "mode", "source_path", "generated_at", "lessons",
+                "generator_version", "task_inventory_hash", "_assessment_specs",
+            },
         )
         self.assertEqual(restored["topic"], "Processing Basics")
         self.assertEqual(restored["mode"], "code")
         self.assertEqual(restored["source_path"], "Code/Processing")
         self.assertTrue(restored["generated_at"])
-        self.assertTrue(restored["lessons"])
-        for lesson in restored["lessons"]:
-            self.assertEqual(
-                set(lesson),
-                {"title", "summary", "content", "example", "exercise", "quiz", "animation_steps"},
-            )
-            self.assertTrue(lesson["title"])
-            self.assertTrue(lesson["summary"])
-            self.assertTrue(lesson["content"])
-            self.assertTrue(lesson["example"])
-            self.assertTrue(lesson["exercise"])
-            self.assertTrue(lesson["quiz"])
-            self.assertEqual(lesson["animation_steps"], [])
+        self.assertEqual(restored["generator_version"], GENERATOR_VERSION)
+        self.assertRegex(restored["task_inventory_hash"], r"^[0-9a-f]{64}$")
+        self.assertEqual(len(restored["lessons"]), 1)
+        lesson = restored["lessons"][0]
+        self.assertEqual(set(lesson), LESSON_FIELDS)
+        self.assertEqual(set(restored["_assessment_specs"]), {lesson["task_id"]})
+        for field in ("title", "summary", "content", "example", "exercise", "quiz"):
+            self.assertTrue(lesson[field], field)
+        self.assertEqual(lesson["animation_steps"], [])
 
-    def test_general_fallback_does_not_claim_concepts_exist_in_project(self):
+    def test_task_without_recognized_concepts_says_so(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "notes.pde").write_text("// setup and draw are not code here\n", encoding="utf-8")
@@ -275,13 +289,13 @@ class CourseBuilderTests(unittest.TestCase):
 
         self.assertEqual(len(course["lessons"]), 1)
         lesson = course["lessons"][0]
-        self.assertIn("Allgemeiner Einstieg", lesson["title"])
-        self.assertIn("Allgemeine Erklärung", lesson["summary"])
-        self.assertIn("kein unterstütztes Konzept erkannt", lesson["summary"])
-        self.assertEqual(lesson["example"], "")
+        self.assertEqual(lesson["title"], root.name)
+        self.assertIn("kein unterstütztes Sprachkonzept", recognized_concepts(lesson))
+        self.assertNotIn("Processing: setup()", lesson["content"])
+        self.assertNotIn("Processing: draw()", lesson["content"])
         self.assertEqual(lesson["animation_steps"], [])
 
-    def test_program_files_are_prioritized_over_markdown_and_limits_are_respected(self):
+    def test_program_files_come_before_markdown_and_explicit_limits_are_respected(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "a.pde").write_text("void setup() {}", encoding="utf-8")
@@ -291,16 +305,19 @@ class CourseBuilderTests(unittest.TestCase):
             (root / "README.md").write_text("README content " * 1000, encoding="utf-8")
 
             selected = select_source_files(root)
-            limited = select_source_files(root, max_files=MAX_SOURCE_FILES, max_chars=32)
+            limited = select_source_files(root, max_files=2, max_chars=32)
 
-        self.assertEqual(len(selected), MAX_SOURCE_FILES)
-        self.assertEqual([source.extension for source in selected], [".pde", ".pde", ".py", ".js"])
-        self.assertTrue(all(source.extension != ".md" for source in selected))
-        self.assertLessEqual(len(limited), MAX_SOURCE_FILES)
+        self.assertIsNone(MAX_SOURCE_FILES)
+        self.assertIsNone(MAX_SOURCE_CHARS)
+        self.assertEqual(
+            [source.extension for source in selected],
+            [".pde", ".pde", ".py", ".js", ".md"],
+        )
+        self.assertLessEqual(len(limited), 2)
         self.assertLessEqual(sum(len(source.content) for source in limited), 32)
-        self.assertEqual(MAX_SOURCE_CHARS, 4_000)
+        self.assertTrue(all(source.extension != ".md" for source in limited))
 
-    def test_mixed_processing_python_and_javascript_sources_create_lessons(self):
+    def test_mixed_processing_python_and_javascript_sources_form_one_lesson(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "sketch.pde").write_text("void setup() {}\n", encoding="utf-8")
@@ -310,16 +327,16 @@ class CourseBuilderTests(unittest.TestCase):
 
             course = build_course(root, "Mixed project")
 
-        titles = {lesson["title"] for lesson in course["lessons"]}
-        self.assertIn("Processing: setup()", titles)
-        self.assertIn("Python: Funktionen", titles)
-        self.assertIn("JavaScript: Klassen", titles)
-        expected_fields = {
-            "title", "summary", "content", "example", "exercise", "quiz", "animation_steps",
-        }
-        for lesson in course["lessons"]:
-            self.assertEqual(set(lesson), expected_fields)
-            self.assertTrue(lesson["example"])
+        self.assertEqual(len(course["lessons"]), 1)
+        lesson = course["lessons"][0]
+        self.assertEqual(set(lesson), LESSON_FIELDS)
+        self.assertEqual(lesson["title"], root.name)
+        concepts = recognized_concepts(lesson)
+        self.assertIn("Processing: setup()", concepts)
+        self.assertIn("Python: Funktionen", concepts)
+        self.assertIn("JavaScript: Klassen", concepts)
+        for filename in ("sketch.pde", "script.py", "app.js"):
+            self.assertIn(f"{filename}:", lesson["example"])
 
     def test_isolated_mixed_course_uses_only_real_concepts_and_source_examples(self):
         source_texts = {
@@ -346,38 +363,24 @@ class CourseBuilderTests(unittest.TestCase):
                 (root / filename).write_text(source, encoding="utf-8")
 
             course = build_course(root, "Mixed offline example")
-            serialized = json.dumps(course, ensure_ascii=False)
-            restored = json.loads(serialized)
+            restored = json.loads(json.dumps(course, ensure_ascii=False))
 
-        lessons = restored["lessons"]
-        expected_titles = {
-            "Processing: setup()",
-            "Python: Funktionen",
-            "JavaScript: Klassen",
-        }
-        expected_fields = {
-            "title", "summary", "content", "example", "exercise", "quiz", "animation_steps",
-        }
-        self.assertEqual({lesson["title"] for lesson in lessons}, expected_titles)
-        self.assertEqual(len(lessons), 3)
-        source_by_title = {
-            "Processing: setup()": source_texts["sketch.pde"],
-            "Python: Funktionen": source_texts["lesson.py"],
-            "JavaScript: Klassen": source_texts["lesson.js"],
-        }
-        for lesson in lessons:
-            self.assertEqual(set(lesson), expected_fields)
-            self.assertTrue(lesson["example"])
-            source_lines = {
-                line.strip() for line in source_by_title[lesson["title"]].splitlines() if line.strip()
-            }
-            self.assertTrue(all(line in source_lines for line in lesson["example"].splitlines()))
-        self.assertEqual(
-            {lesson["title"] for lesson in restored["lessons"]},
-            expected_titles,
-        )
+        self.assertEqual(len(restored["lessons"]), 1)
+        lesson = restored["lessons"][0]
+        concepts = recognized_concepts(lesson)
+        for real in ("Processing: setup()", "Python: Funktionen", "JavaScript: Klassen"):
+            self.assertIn(real, concepts)
+        for imaginary in (
+            "Processing: Klassen", "Processing: Bedingungen",
+            "Python: Klassen", "Python: while-Schleifen", "Python: for-Schleifen",
+            "JavaScript: Funktionen", "JavaScript: Bedingungen",
+            "JavaScript: while-Schleifen", "JavaScript: for-Schleifen",
+        ):
+            self.assertNotIn(imaginary, concepts)
+        for filename, source in source_texts.items():
+            self.assertIn(f"{filename}:\n{source.strip()}", lesson["example"])
 
-    def test_processing_classic_and_for_each_loops_have_separate_lessons(self):
+    def test_processing_classic_and_for_each_loops_are_recognized_separately(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "sketch.pde").write_text(
@@ -390,22 +393,17 @@ class CourseBuilderTests(unittest.TestCase):
 
             course = build_course(root, "Processing loops")
 
-        lessons = {lesson["title"]: lesson for lesson in course["lessons"]}
-        classic = lessons["Processing: for-Schleifen"]
-        for_each = lessons["Processing: for-each-Schleifen"]
-        self.assertEqual(classic["example"], "for (int i = 0; i < 3; i++) {}")
-        self.assertEqual(for_each["example"], "for (Particle item : particles) {}")
-        self.assertIn("klassische for-Schleife", classic["content"])
-        self.assertIn("drei Teile", classic["quiz"])
-        self.assertIn("Elemente einer Sammlung", for_each["content"])
-        self.assertIn("Schleifenvariable", for_each["quiz"])
-        expected_fields = {
-            "title", "summary", "content", "example", "exercise", "quiz", "animation_steps",
-        }
-        self.assertEqual(set(classic), expected_fields)
-        self.assertEqual(set(for_each), expected_fields)
+        concepts = recognized_concepts(course["lessons"][0])
+        self.assertIn(
+            "Processing: for-Schleifen — erkannt in sketch.pde: for (int i = 0; i < 3; i++) {}",
+            concepts,
+        )
+        self.assertIn(
+            "Processing: for-each-Schleifen — erkannt in sketch.pde: for (Particle item : particles) {}",
+            concepts,
+        )
 
-    def test_javascript_classic_and_for_of_loops_have_separate_lessons(self):
+    def test_javascript_classic_and_for_of_loops_are_recognized_separately(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "loops.js").write_text(
@@ -416,20 +414,16 @@ class CourseBuilderTests(unittest.TestCase):
 
             course = build_course(root, "JavaScript loops")
 
-        lessons = {lesson["title"]: lesson for lesson in course["lessons"]}
-        classic = lessons["JavaScript: for-Schleifen"]
-        for_of = lessons["JavaScript: for...of-Schleifen"]
-        self.assertEqual(classic["example"], "for (let index = 0; index < values.length; index++) {}")
-        self.assertEqual(for_of["example"], "for (const value of values) {}")
-        self.assertIn("Initialisierung", classic["content"])
-        self.assertIn("klassischen for-Schleife", classic["quiz"])
-        self.assertIn("Werte eines Iterables", for_of["content"])
-        self.assertIn("Schleifenvariable", for_of["quiz"])
-        expected_fields = {
-            "title", "summary", "content", "example", "exercise", "quiz", "animation_steps",
-        }
-        self.assertEqual(set(classic), expected_fields)
-        self.assertEqual(set(for_of), expected_fields)
+        concepts = recognized_concepts(course["lessons"][0])
+        self.assertIn(
+            "JavaScript: for-Schleifen — erkannt in loops.js: "
+            "for (let index = 0; index < values.length; index++) {}",
+            concepts,
+        )
+        self.assertIn(
+            "JavaScript: for...of-Schleifen — erkannt in loops.js: for (const value of values) {}",
+            concepts,
+        )
 
 
 if __name__ == "__main__":

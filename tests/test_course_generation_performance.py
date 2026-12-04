@@ -81,8 +81,8 @@ class CourseGenerationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(response["created"])
                 content = response["content"]
                 self.assertEqual(len(content["lessons"]), 1)
-                self.assertEqual(content["lessons"][0]["title"], "Processing: draw()")
-                self.assertEqual(content["lessons"][0]["example"], "void draw() {}")
+                self.assertEqual(content["lessons"][0]["title"], "creative-coding-master")
+                self.assertIn("void draw() {}", content["lessons"][0]["example"])
                 self.assertEqual(
                     set(content["lessons"][0]),
                     {"title", "summary", "content", "example", "exercise", "quiz", "animation_steps"},
