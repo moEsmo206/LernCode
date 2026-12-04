@@ -83,10 +83,37 @@ class CourseGenerationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(content["lessons"]), 1)
                 self.assertEqual(content["lessons"][0]["title"], "creative-coding-master")
                 self.assertIn("void draw() {}", content["lessons"][0]["example"])
+                saved_lesson = content["lessons"][0]
                 self.assertEqual(
-                    set(content["lessons"][0]),
-                    {"title", "summary", "content", "example", "exercise", "quiz", "animation_steps"},
+                    set(saved_lesson),
+                    {
+                        "title", "summary", "content", "example", "exercise", "quiz", "animation_steps",
+                        "task_id", "order", "statement", "code_context", "knowledge_test", "programming_tasks",
+                    },
                 )
+                self.assertEqual(saved_lesson["order"], 1)
+                self.assertEqual(saved_lesson["code_context"][0]["content"], "void draw() {}")
+                self.assertTrue(saved_lesson["knowledge_test"])
+                self.assertTrue(saved_lesson["programming_tasks"])
+                saved_text = (result_dir / "Creative" / "learning_content.json").read_text(encoding="utf-8")
+                self.assertNotIn("_assessment_specs", saved_text)
+                self.assertNotIn("correct_option", saved_text)
+
+                specs_path = root / "Musterloesungen" / "Creative" / "assessment_specs.json"
+                self.assertTrue(specs_path.is_file())
+                stored_specs = json.loads(specs_path.read_text(encoding="utf-8"))
+                self.assertEqual(stored_specs["task_inventory_hash"], content["task_inventory_hash"])
+                self.assertRegex(content["task_inventory_hash"], r"^[0-9a-f]{64}$")
+                lesson_specs = stored_specs["specs"][saved_lesson["task_id"]]
+                self.assertEqual(
+                    set(lesson_specs["knowledge_test"]),
+                    {question["id"] for question in saved_lesson["knowledge_test"]},
+                )
+                for question in saved_lesson["knowledge_test"]:
+                    self.assertIn(
+                        lesson_specs["knowledge_test"][question["id"]]["correct_option"],
+                        {option["id"] for option in question["options"]},
+                    )
                 self.assertEqual(content["lessons"][0]["animation_steps"], [])
                 self.assertEqual(content["model"], "Regelbasiert · offline")
                 self.assertEqual(content["progress"], previous_progress)
@@ -244,6 +271,7 @@ class CourseGenerationPerformanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("invalid test source", raised.exception.detail)
             self.assertFalse((result_dir / "Creative" / "learning_content.json").exists())
             self.assertFalse((root / "lerninhaltGen").exists())
+            self.assertFalse((root / "Musterloesungen").exists())
             builder_call.assert_called_once()
             model_call.assert_not_awaited()
 

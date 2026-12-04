@@ -1,3 +1,4 @@
+import copy
 import json
 import tempfile
 import unittest
@@ -8,7 +9,10 @@ from App.course_builder import (
     MAX_SOURCE_CHARS,
     MAX_SOURCE_FILES,
     SourceFile,
+    CourseValidationError,
+    NO_STATEMENT_TEXT,
     TaskDiscoveryError,
+    validate_course,
     build_course,
     detect_javascript_concepts,
     detect_python_concepts,
@@ -234,7 +238,7 @@ class JavaScriptConceptDetectionTests(unittest.TestCase):
 
 
 LESSON_FIELDS = {
-    "task_id", "title", "summary", "content", "example", "exercise", "quiz",
+    "task_id", "order", "statement", "code_context", "title", "summary", "content", "example", "exercise", "quiz",
     "animation_steps", "sections", "knowledge_test", "programming_tasks",
 }
 
@@ -528,6 +532,112 @@ class TaskToLessonMappingTests(unittest.TestCase):
                 "Aufgabe2.md": "Zwei",
                 "helper.py": "x = 1\n",
             })
+
+
+class LessonStructureTests(unittest.TestCase):
+    """Jede Lektion braucht ID, Reihenfolge, Aufgabenstellung, Code-Kontext und Prüfungen."""
+
+    def build(self, files):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "projekt"
+            for relative_path, content in files.items():
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            return build_course(root, "Struktur")
+
+    def course_with_thirty_tasks(self):
+        files = {}
+        for index in range(1, 31):
+            files[f"Aufgabe{index:02d}/README.md"] = f"Zeichne {index} Kreise."
+            files[f"Aufgabe{index:02d}/sketch.pde"] = f"void draw() {{\n  for (int i = 0; i < {index}; i++) {{}}\n}}\n"
+        return self.build(files)
+
+    def test_every_lesson_is_complete(self):
+        course = self.course_with_thirty_tasks()
+        validate_course(course)
+        lessons = course["lessons"]
+        self.assertEqual([lesson["order"] for lesson in lessons], list(range(1, 31)))
+        self.assertEqual(len({lesson["task_id"] for lesson in lessons}), 30)
+        for index, lesson in enumerate(lessons, start=1):
+            self.assertEqual(lesson["statement"]["text"], f"Zeichne {index} Kreise.")
+            self.assertEqual(lesson["statement"]["source"], f"Aufgabe{index:02d}/README.md")
+            self.assertEqual(lesson["code_context"], [{
+                "path": f"Aufgabe{index:02d}/sketch.pde",
+                "language": "processing",
+                "content": f"void draw() {{\n  for (int i = 0; i < {index}; i++) {{}}\n}}\n",
+            }])
+            specs = course["_assessment_specs"][lesson["task_id"]]
+            self.assertTrue(lesson["knowledge_test"])
+            self.assertEqual({question["id"] for question in lesson["knowledge_test"]}, set(specs["knowledge_test"]))
+            self.assertTrue(lesson["programming_tasks"])
+            self.assertEqual(
+                [item["id"] for item in lesson["programming_tasks"]],
+                [item["id"] for item in specs["programming_tasks"]],
+            )
+
+    def test_missing_statement_and_missing_code_are_marked_explicitly(self):
+        course = self.build({
+            "Aufgabe1/sketch.pde": "void draw() {}\n",
+            "Aufgabe2/README.md": "Nur Text.",
+        })
+        without_statement, without_code = course["lessons"]
+        self.assertEqual(without_statement["statement"], {"text": NO_STATEMENT_TEXT, "source": ""})
+        self.assertEqual(without_code["statement"], {"text": "Nur Text.", "source": "Aufgabe2/README.md"})
+        self.assertEqual(without_code["code_context"], [])
+
+    def test_answer_options_do_not_reveal_the_solution(self):
+        course = self.course_with_thirty_tasks()
+        correct_positions = set()
+        for lesson in course["lessons"]:
+            answers = course["_assessment_specs"][lesson["task_id"]]["knowledge_test"]
+            for question in lesson["knowledge_test"]:
+                option_ids = [option["id"] for option in question["options"]]
+                self.assertEqual(option_ids, ["a", "b", "c"][:len(option_ids)])
+                self.assertNotIn("correct", json.dumps(question))
+                correct_positions.add(option_ids.index(answers[question["id"]]["correct_option"]))
+        self.assertGreater(len(correct_positions), 1)
+
+    def test_correct_answer_still_points_to_the_right_text(self):
+        course = self.build({"Aufgabe1/loop.pde": "void draw() {\n  for (int i = 0; i < 3; i++) {}\n}\n"})
+        lesson = course["lessons"][0]
+        answers = course["_assessment_specs"][lesson["task_id"]]["knowledge_test"]
+        logic = next(question for question in lesson["knowledge_test"] if question["id"] == "programming-logic")
+        correct = next(option for option in logic["options"] if option["id"] == answers["programming-logic"]["correct_option"])
+        self.assertEqual(correct["text"], answers["programming-logic"]["feedback"])
+
+    def test_course_building_is_deterministic(self):
+        first = self.course_with_thirty_tasks()
+        second = self.course_with_thirty_tasks()
+        self.assertEqual(first["lessons"], second["lessons"])
+        self.assertEqual(first["_assessment_specs"], second["_assessment_specs"])
+
+    def test_validation_reports_each_missing_part(self):
+        valid = self.build({"Aufgabe1/a.pde": "void draw() {}\n", "Aufgabe2/b.pde": "void setup() {}\n"})
+
+        def spec(course, index=0):
+            return course["_assessment_specs"][course["lessons"][index]["task_id"]]
+
+        breakages = {
+            "keine ID": lambda c: c["lessons"][0].pop("task_id"),
+            "nicht eindeutig": lambda c: c["lessons"][1].update(task_id=c["lessons"][0]["task_id"]),
+            "Reihenfolge": lambda c: c["lessons"][1].update(order=5),
+            "keine Aufgabenstellung": lambda c: c["lessons"][0].update(statement={"text": " ", "source": ""}),
+            "kein Code-Kontext": lambda c: c["lessons"][0].pop("code_context"),
+            "Code-Kontext ist unvollständig": lambda c: c["lessons"][0]["code_context"][0].pop("content"),
+            "kein Wissenstest": lambda c: c["lessons"][0].update(knowledge_test=[]),
+            "keine gültige Musterlösung": lambda c: spec(c)["knowledge_test"].clear(),
+            "keine Programmieraufgabe": lambda c: c["lessons"][0].update(programming_tasks=[]),
+            "passen nicht zusammen": lambda c: spec(c)["programming_tasks"].pop(),
+            "keine Prüfungsdaten": lambda c: c["_assessment_specs"].pop(c["lessons"][0]["task_id"]),
+        }
+        for expected_message, breakage in breakages.items():
+            with self.subTest(expected_message):
+                broken = copy.deepcopy(valid)
+                breakage(broken)
+                with self.assertRaises(CourseValidationError) as raised:
+                    validate_course(broken)
+                self.assertIn(expected_message, str(raised.exception))
 
 
 if __name__ == "__main__":

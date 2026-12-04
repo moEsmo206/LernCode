@@ -20,12 +20,19 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from App.course_builder import build_course
 
+# Felder, die jede gespeicherte Lektion zusätzlich enthält. Musterlösungen
+# (_assessment_specs) gehören bewusst nicht dazu.
+LESSON_STRUCTURE_FIELDS = (
+    "task_id", "order", "statement", "code_context", "knowledge_test", "programming_tasks",
+)
+
 
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 CONFIG_PATH = APP_DIR / "config.json"
 START_CONFIG_PATH = ROOT_DIR / "start.json"
 RESULT_DIR = ROOT_DIR / "Result"
+ASSESSMENT_DIR_NAME = "Musterloesungen"
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
 GEMINI_DAILY_REQUEST_LIMIT = 5
 GEMINI_USAGE_PATH = RESULT_DIR / "gemini_usage.json"
@@ -256,6 +263,22 @@ def topic_directory(topic: str) -> Path:
     return directory
 
 
+def assessment_specs_path(topic: str) -> Path:
+    """Private Musterlösungen eines Themas. Liegt bewusst außerhalb von Result/ und Code/,
+    damit die Lösungen weder an die Oberfläche noch über /api/file ausgeliefert werden."""
+    if not topic.strip() or topic.strip() in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Ungültiges Thema.")
+    base = ROOT_DIR / ASSESSMENT_DIR_NAME
+    if base.is_symlink():
+        raise HTTPException(status_code=400, detail="Der Ordner Musterloesungen darf kein symbolischer Link sein.")
+    candidate = base / safe_filename(topic.strip())
+    if candidate.is_symlink():
+        raise HTTPException(status_code=400, detail="Themenordner darf kein symbolischer Link sein.")
+    if not candidate.resolve().is_relative_to(base.resolve()):
+        raise HTTPException(status_code=400, detail="Ungültiger Themenpfad.")
+    return candidate.resolve() / "assessment_specs.json"
+
+
 def progress_path(project: str, topic: str | None = None) -> Path:
     filename = f"{safe_filename(project)}_progress.json"
     return (topic_directory(topic) / filename) if topic else (RESULT_DIR / filename)
@@ -475,6 +498,7 @@ def parse_learning_response(
     *,
     expected_lesson_count: int | None = 2,
     source_label: str = "Das lokale Modell",
+    structure_fields: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     candidate = response.strip()
     if candidate.startswith("```"):
@@ -511,6 +535,8 @@ def parse_learning_response(
             "exercise": str(lesson.get("exercise", ""))[:4_000],
             "quiz": str(lesson.get("quiz", ""))[:2_000],
             "animation_steps": [str(step)[:300] for step in steps[:3]] if mode == "theory" else [],
+            # Strukturfelder werden unverändert übernommen (nicht gekürzt), damit nichts verloren geht.
+            **{field: lesson[field] for field in structure_fields if field in lesson},
         })
     if expected_lesson_count is not None and len(normalized) != expected_lesson_count:
         raise HTTPException(
@@ -614,8 +640,19 @@ async def generate_learning(request: GenerateRequest) -> dict[str, Any]:
         # Jede Aufgabe ist genau eine Lektion: nichts darf beim Speichern wegfallen.
         expected_lesson_count=len(built_course.get("lessons", [])),
         source_label="Der regelbasierte Builder",
+        structure_fields=LESSON_STRUCTURE_FIELDS,
     )
     content["model"] = "Regelbasiert · offline"
+    inventory_hash = built_course.get("task_inventory_hash", "")
+    content["task_inventory_hash"] = inventory_hash
+    # Musterlösungen zuerst und getrennt vom Kurs speichern: Sie dürfen nie in
+    # learning_content.json oder an der Oberfläche landen.
+    write_json_atomic(assessment_specs_path(topic), {
+        "topic": topic,
+        "generated_at": content["generated_at"],
+        "task_inventory_hash": inventory_hash,
+        "specs": built_course.get("_assessment_specs", {}),
+    })
     write_json_atomic(new_learning_archive_path(topic), content)
     write_json_atomic(destination, content)
     return {"created": True, "content": {**content, "progress": read_learning_progress(topic)}}

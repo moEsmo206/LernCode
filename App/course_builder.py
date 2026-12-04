@@ -32,6 +32,13 @@ TASK_MARKER = re.compile(r"^(?:aufgabe|task|challenge)(?:[\s_-]*\w.*)?$", re.IGN
 TASK_FILE_MARKER = re.compile(
     r"^(?:aufgabe|task|challenge)[\s_-]*[\w.-]+$", re.IGNORECASE
 )
+NO_STATEMENT_TEXT = "Für diese Aufgabe wurde keine separate Aufgabenstellung gefunden."
+LANGUAGE_BY_EXTENSION = {
+    ".pde": "processing", ".py": "python", ".js": "javascript", ".jsx": "javascript",
+    ".mjs": "javascript", ".cjs": "javascript", ".ts": "typescript", ".tsx": "typescript",
+    ".java": "java", ".cpp": "cpp", ".c": "c", ".h": "c", ".hpp": "cpp", ".cs": "csharp",
+    ".go": "go", ".rs": "rust", ".php": "php", ".rb": "ruby", ".sh": "shell",
+}
 
 
 @dataclass(frozen=True)
@@ -56,6 +63,10 @@ class LearningTask:
 
 class TaskDiscoveryError(ValueError):
     pass
+
+
+class CourseValidationError(ValueError):
+    """Eine Lektion ist unvollständig (ID, Reihenfolge, Aufgabe, Code oder Prüfung fehlt)."""
 
 
 CONCEPT_PATTERNS = {
@@ -950,7 +961,7 @@ def _learning_sections(task: LearningTask, concepts: list[dict[str, str]]) -> li
         f"{concept['label']} — erkannt in {concept['source']}: {concept['example']}"
         for concept in concepts
     ) or "Im Quellcode wurde kein unterstütztes Sprachkonzept automatisch erkannt."
-    statement = task.statement.strip() or "Für diese Aufgabe wurde keine separate Aufgabenstellung gefunden."
+    statement = task.statement.strip() or NO_STATEMENT_TEXT
     files = "\n".join(
         f"- {source.path}" for source in task.source_files
     ) or (f"- {task.statement_path}" if task.statement_path else "- Keine Quelldatei zugeordnet.")
@@ -1189,9 +1200,11 @@ def build_course(
     tasks = discover_tasks(project_root)
     lessons = []
     assessment_specs: dict[str, Any] = {}
-    for task in tasks:
+    for order, task in enumerate(tasks, start=1):
         concepts = _task_concepts(task) if mode == "code" else []
         knowledge_test, private_answers = _automatic_knowledge_test(task, concepts)
+        if not task.custom_knowledge_test:
+            knowledge_test, private_answers = _neutral_option_ids(task.task_id, knowledge_test, private_answers)
         programming_tasks, private_programming_tasks = _programming_tasks(task)
         sections = _learning_sections(task, concepts)
         code_examples = [
@@ -1205,6 +1218,19 @@ def build_course(
         )
         lessons.append({
             "task_id": task.task_id,
+            "order": order,
+            "statement": {
+                "text": task.statement.strip() or NO_STATEMENT_TEXT,
+                "source": task.statement_path,
+            },
+            "code_context": [
+                {
+                    "path": source.path,
+                    "language": LANGUAGE_BY_EXTENSION.get(source.extension, source.extension.lstrip(".")),
+                    "content": source.content,
+                }
+                for source in task.source_files
+            ],
             "title": task.title,
             "summary": summary,
             "content": "\n\n".join(f"{section['title']}\n{section['content']}" for section in sections),
@@ -1236,7 +1262,7 @@ def build_course(
     inventory_hash = hashlib.sha256(
         json.dumps(inventory, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()
-    return {
+    course = {
         "topic": topic.strip(),
         "mode": mode,
         "source_path": source_path or project_root.as_posix(),
@@ -1246,3 +1272,132 @@ def build_course(
         "lessons": lessons,
         "_assessment_specs": assessment_specs,
     }
+    validate_course(course)
+    return course
+
+
+def _neutral_option_ids(
+    task_id: str,
+    questions: list[dict[str, Any]],
+    answers: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Gibt Antwortoptionen neutrale IDs (a, b, c …) in fester, gemischter Reihenfolge.
+
+    Sonst wäre die richtige Antwort an ihrer ID ("correct") und an ihrer Position
+    (immer zuerst) erkennbar. Die Reihenfolge hängt nur von Aufgabe und Frage ab,
+    damit derselbe Kurs immer gleich aussieht.
+    """
+    public_questions = []
+    private_answers = {}
+    for question in questions:
+        options = question["options"]
+        seed = hashlib.sha256(f"{task_id}:{question['id']}".encode("utf-8")).digest()[0]
+        shift = seed % len(options)
+        shuffled = options[shift:] + options[:shift]
+        renamed = {option["id"]: chr(ord("a") + index) for index, option in enumerate(shuffled)}
+        public_questions.append({
+            **question,
+            "options": [{**option, "id": renamed[option["id"]]} for option in shuffled],
+        })
+        answer = answers[question["id"]]
+        private_answers[question["id"]] = {**answer, "correct_option": renamed[answer["correct_option"]]}
+    return public_questions, private_answers
+
+
+def _non_empty_string(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate_course(course: dict[str, Any]) -> None:
+    """Prüft, dass jede Lektion vollständig ist; wirft CourseValidationError mit allen Mängeln."""
+    problems: list[str] = []
+    lessons = course.get("lessons")
+    specs = course.get("_assessment_specs")
+    if not isinstance(lessons, list) or not lessons:
+        raise CourseValidationError("Der Kurs enthält keine Lektionen.")
+    if not isinstance(specs, dict):
+        raise CourseValidationError("Der Kurs enthält keine Prüfungsdaten (_assessment_specs).")
+
+    seen_ids: set[str] = set()
+    for position, lesson in enumerate(lessons, start=1):
+        name = f"Lektion {position}"
+        if not isinstance(lesson, dict):
+            problems.append(f"{name}: ist kein Objekt.")
+            continue
+        if _non_empty_string(lesson.get("title")):
+            name = f"Lektion {position} ({lesson['title']})"
+
+        task_id = lesson.get("task_id")
+        if not _non_empty_string(task_id):
+            problems.append(f"{name}: keine ID.")
+        elif task_id in seen_ids:
+            problems.append(f"{name}: ID {task_id} ist nicht eindeutig.")
+        else:
+            seen_ids.add(task_id)
+
+        if lesson.get("order") != position:
+            problems.append(f"{name}: Reihenfolge ist {lesson.get('order')!r}, erwartet {position}.")
+
+        statement = lesson.get("statement")
+        if not isinstance(statement, dict) or not _non_empty_string(statement.get("text")):
+            problems.append(f"{name}: keine Aufgabenstellung.")
+        elif not isinstance(statement.get("source"), str):
+            problems.append(f"{name}: Quelle der Aufgabenstellung fehlt.")
+
+        code_context = lesson.get("code_context")
+        if not isinstance(code_context, list):
+            problems.append(f"{name}: kein Code-Kontext.")
+        else:
+            paths = [item.get("path") for item in code_context if isinstance(item, dict)]
+            if len(paths) != len(code_context) or not all(
+                _non_empty_string(item.get("path"))
+                and isinstance(item.get("language"), str)
+                and isinstance(item.get("content"), str)
+                for item in code_context
+            ):
+                problems.append(f"{name}: Code-Kontext ist unvollständig (path, language, content).")
+            elif len({path.casefold() for path in paths}) != len(paths):
+                problems.append(f"{name}: Code-Kontext enthält eine Datei doppelt.")
+
+        lesson_specs = specs.get(task_id) if isinstance(task_id, str) else None
+        if not isinstance(lesson_specs, dict):
+            problems.append(f"{name}: keine Prüfungsdaten.")
+            lesson_specs = {}
+
+        questions = lesson.get("knowledge_test")
+        answers = lesson_specs.get("knowledge_test", {})
+        if not isinstance(questions, list) or not questions:
+            problems.append(f"{name}: kein Wissenstest.")
+        else:
+            question_ids = [question.get("id") for question in questions if isinstance(question, dict)]
+            if len(question_ids) != len(questions) or len(set(question_ids)) != len(question_ids):
+                problems.append(f"{name}: Wissenstest hat fehlende oder doppelte Frage-IDs.")
+            for question in questions:
+                if not isinstance(question, dict):
+                    continue
+                options = question.get("options")
+                option_ids = {option.get("id") for option in options or [] if isinstance(option, dict)}
+                answer = answers.get(question.get("id")) if isinstance(answers, dict) else None
+                if not _non_empty_string(question.get("question")) or not isinstance(options, list) or len(options) < 2:
+                    problems.append(f"{name}: Frage {question.get('id')!r} hat keinen Text oder zu wenige Antworten.")
+                elif not isinstance(answer, dict) or answer.get("correct_option") not in option_ids:
+                    problems.append(f"{name}: Frage {question.get('id')!r} hat keine gültige Musterlösung.")
+
+        practice = lesson.get("programming_tasks")
+        practice_specs = lesson_specs.get("programming_tasks", [])
+        if not isinstance(practice, list) or not practice:
+            problems.append(f"{name}: keine Programmieraufgabe.")
+        else:
+            practice_ids = [item.get("id") for item in practice if isinstance(item, dict)]
+            spec_ids = {item.get("id") for item in practice_specs if isinstance(item, dict)}
+            if len(practice_ids) != len(practice) or len(set(practice_ids)) != len(practice_ids):
+                problems.append(f"{name}: Programmieraufgaben haben fehlende oder doppelte IDs.")
+            if not all(_non_empty_string(item.get("prompt")) for item in practice if isinstance(item, dict)):
+                problems.append(f"{name}: Programmieraufgabe ohne Aufgabentext.")
+            if set(practice_ids) != spec_ids:
+                problems.append(f"{name}: Programmieraufgaben und Prüfungsdaten passen nicht zusammen.")
+
+    if set(specs) != seen_ids:
+        problems.append("Prüfungsdaten gehören zu Aufgaben, die keine Lektion haben.")
+    if problems:
+        raise CourseValidationError("Der Kurs ist unvollständig:\n- " + "\n- ".join(problems))
