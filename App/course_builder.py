@@ -491,6 +491,24 @@ def _is_task_statement(source_file: SourceFile) -> bool:
     return source_file.extension in STATEMENT_EXTENSIONS and bool(TASK_FILE_MARKER.fullmatch(stem))
 
 
+def _assignment_headings(source_file: SourceFile) -> list[str]:
+    return [
+        match.group(1).strip().rstrip("#").strip()
+        for match in re.finditer(
+            r"(?im)^\s{0,3}#{1,6}\s*((?:Aufgabe|Task|Challenge)\b[^\r\n]*)",
+            source_file.content,
+        )
+    ]
+
+
+def _matches_task_file(source_file: SourceFile, statement_file: SourceFile) -> bool:
+    code_stem = Path(source_file.path).stem.casefold()
+    statement_stem = Path(statement_file.path).stem.casefold()
+    if not code_stem.startswith(statement_stem):
+        return False
+    return len(code_stem) == len(statement_stem) or code_stem[len(statement_stem)] in " _-."
+
+
 def _make_auto_task(
     title: str,
     identity: str,
@@ -520,20 +538,24 @@ def discover_tasks(project_root: Path) -> list[LearningTask]:
     by_path = {item.path: item for item in files}
     code_files = {path: item for path, item in by_path.items() if item.extension in CODE_EXTENSIONS}
     statement_files = {path: item for path, item in by_path.items() if item.extension in STATEMENT_EXTENSIONS}
-    task_directories = sorted(
-        (
-            Path(path).parent
-            for path, item in code_files.items()
-            if any(_is_task_directory(parent) for parent in (Path(path).parent, *Path(path).parents))
-        ),
+    task_roots = sorted(
+        {
+            parent
+            for path in code_files
+            for parent in Path(path).parents
+            if _is_task_directory(parent)
+        },
         key=lambda item: (len(item.parts), item.as_posix().casefold()),
     )
-    task_roots = []
-    for directory in task_directories:
-        marked = next((parent for parent in directory.parents if _is_task_directory(parent)), None)
-        candidate = marked or directory
-        if candidate not in task_roots and not any(candidate.is_relative_to(parent) for parent in task_roots):
-            task_roots.append(candidate)
+    if any(
+        child != parent and child.is_relative_to(parent)
+        for parent in task_roots
+        for child in task_roots
+    ):
+        raise TaskDiscoveryError(
+            "Verschachtelte Aufgabenordner können nicht eindeutig zugeordnet werden. "
+            "Bitte ordne sie in learning_tasks.json zu."
+        )
 
     tasks = []
     claimed_code: set[str] = set()
@@ -548,10 +570,41 @@ def discover_tasks(project_root: Path) -> list[LearningTask]:
             item for path, item in statement_files.items()
             if path == task_root.as_posix() or path.startswith(prefix)
         ]
-        statement = next(
-            (item for item in grouped_statements if Path(item.path).name.casefold() == "readme.md"),
-            grouped_statements[0] if grouped_statements else None,
-        )
+        task_statements = [
+            item for item in grouped_statements
+            if _is_task_statement(item) or _assignment_headings(item)
+        ]
+        named_task_statements = [
+            item for item in task_statements if _is_task_statement(item)
+        ]
+        if len(named_task_statements) > 1 and len(named_task_statements) == len(task_statements):
+            continue
+        if len(task_statements) > 1:
+            raise TaskDiscoveryError(
+                f"Mehrere Aufgabenstellungen im Aufgabenordner '{task_root.as_posix()}': "
+                + ", ".join(item.path for item in task_statements)
+                + ". Bitte ordne sie in learning_tasks.json zu."
+            )
+        statement = task_statements[0] if task_statements else None
+        if statement is None:
+            readmes = [
+                item for item in grouped_statements
+                if Path(item.path).name.casefold() == "readme.md"
+            ]
+            if len(readmes) > 1:
+                raise TaskDiscoveryError(
+                    f"Mehrere README-Aufgabenstellungen im Aufgabenordner '{task_root.as_posix()}'. "
+                    "Bitte ordne sie in learning_tasks.json zu."
+                )
+            statement = readmes[0] if readmes else (
+                grouped_statements[0] if len(grouped_statements) == 1 else None
+            )
+            if len(grouped_statements) > 1 and statement is None:
+                raise TaskDiscoveryError(
+                    f"Mehrere mögliche Aufgabenstellungen im Aufgabenordner '{task_root.as_posix()}': "
+                    + ", ".join(item.path for item in grouped_statements)
+                    + ". Bitte ordne sie in learning_tasks.json zu."
+                )
         tasks.append(_make_auto_task(
             task_root.name,
             task_root.as_posix(),
@@ -573,24 +626,46 @@ def discover_tasks(project_root: Path) -> list[LearningTask]:
     for parent, statements in sorted(statements_by_parent.items()):
         sibling_code = [
             item for path, item in code_files.items()
-            if Path(path).parent.as_posix() == parent and path not in claimed_code
-        ]
-        if len(statements) > 1 and sibling_code:
-            raise TaskDiscoveryError(
-                f"Mehrere Aufgabenbeschreibungen und nicht zugeordneter Code in '{parent}': "
-                + ", ".join(item.path for item in statements + sibling_code)
-                + ". Bitte ordne die Dateien in learning_tasks.json zu."
+            if (
+                (
+                    parent == "."
+                    or Path(path).parent.as_posix() == parent
+                    or Path(path).parent.as_posix().startswith(parent.rstrip("/") + "/")
+                )
+                and path not in claimed_code
             )
-        for statement in statements:
-            matched = []
-            if len(statements) == 1:
-                matched = sibling_code
-            else:
-                stem = Path(statement.path).stem.casefold()
-                matched = [
-                    item for item in sibling_code
-                    if Path(item.path).stem.casefold().startswith(stem)
+        ]
+        if len(statements) == 1:
+            assignments = [(statements[0], sibling_code)]
+        else:
+            assignments_by_statement = {item.path: [] for item in statements}
+            unassigned = []
+            for source in sibling_code:
+                matches = [
+                    statement for statement in statements
+                    if _matches_task_file(source, statement)
                 ]
+                if len(matches) > 1:
+                    raise TaskDiscoveryError(
+                        f"Programmdatei '{source.path}' passt zu mehreren Aufgabenstellungen: "
+                        + ", ".join(item.path for item in matches)
+                        + ". Bitte ordne sie in learning_tasks.json zu."
+                    )
+                if matches:
+                    assignments_by_statement[matches[0].path].append(source)
+                else:
+                    unassigned.append(source)
+            if unassigned:
+                raise TaskDiscoveryError(
+                    f"Nicht eindeutig zugeordnete Programmdateien in '{parent}': "
+                    + ", ".join(item.path for item in unassigned)
+                    + ". Bitte ordne sie in learning_tasks.json zu."
+                )
+            assignments = [
+                (statement, assignments_by_statement[statement.path])
+                for statement in statements
+            ]
+        for statement, matched in assignments:
             tasks.append(_make_auto_task(
                 Path(statement.path).stem,
                 statement.path,
@@ -600,12 +675,41 @@ def discover_tasks(project_root: Path) -> list[LearningTask]:
             claimed_statements.add(statement.path)
             claimed_code.update(item.path for item in matched)
 
+    remaining_statements = [
+        item for path, item in statement_files.items()
+        if path not in claimed_statements and not _is_task_statement(item)
+    ]
+    assignment_docs = [
+        (item, _assignment_headings(item))
+        for item in remaining_statements
+        if _assignment_headings(item)
+    ]
+    if any(len(headings) != 1 for _, headings in assignment_docs):
+        raise TaskDiscoveryError(
+            "Ein Dokument enthält mehrere mögliche Aufgabenstellungen. "
+            "Bitte ordne sie in learning_tasks.json zu."
+        )
+    if assignment_docs:
+        if len(assignment_docs) > 1 or tasks:
+            raise TaskDiscoveryError(
+                "Aufgabenstellungen in allgemeinen Dokumenten lassen sich nicht eindeutig "
+                "den übrigen Dateien zuordnen. Bitte ordne sie in learning_tasks.json zu."
+            )
+        statement, headings = assignment_docs[0]
+        tasks.append(_make_auto_task(
+            headings[0],
+            statement.path,
+            statement,
+            [item for path, item in code_files.items() if path not in claimed_code],
+        ))
+        claimed_statements.add(statement.path)
+        claimed_code.update(
+            path for path in code_files if path not in claimed_code
+        )
+
     remaining_code = [item for path, item in code_files.items() if path not in claimed_code]
     if remaining_code:
-        source_directories = {
-            Path(item.path).parts[0] for item in remaining_code if len(Path(item.path).parts) > 1
-        }
-        if len(source_directories) > 1 and tasks:
+        if tasks:
             raise TaskDiscoveryError(
                 "Nicht zugeordnete Programmdateien bleiben übrig: "
                 + ", ".join(item.path for item in remaining_code)
@@ -617,25 +721,6 @@ def discover_tasks(project_root: Path) -> list[LearningTask]:
             None,
             remaining_code,
         ))
-
-    remaining_statements = [
-        item for path, item in statement_files.items()
-        if path not in claimed_statements and not _is_task_statement(item)
-    ]
-    if not tasks and remaining_statements:
-        assignment_docs = [
-            item for item in remaining_statements
-            if re.search(r"(?im)^\s{0,3}#{1,6}\s*(?:Aufgabe|Task|Challenge)\b", item.content)
-        ]
-        if len(assignment_docs) > 1:
-            raise TaskDiscoveryError(
-                "Mehrere mögliche Aufgabenstellungen in allgemeinen Dokumenten gefunden: "
-                + ", ".join(item.path for item in assignment_docs)
-                + ". Bitte ordne sie in learning_tasks.json zu."
-            )
-        if assignment_docs:
-            doc = assignment_docs[0]
-            tasks.append(_make_auto_task(Path(doc.path).stem, doc.path, doc, []))
 
     if not tasks and code_files:
         tasks.append(_make_auto_task(project_root.name, ".", None, list(code_files.values())))

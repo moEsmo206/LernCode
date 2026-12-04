@@ -7,10 +7,12 @@ from App.course_builder import (
     MAX_SOURCE_CHARS,
     MAX_SOURCE_FILES,
     SourceFile,
+    TaskDiscoveryError,
     build_course,
     detect_javascript_concepts,
     detect_python_concepts,
     detect_processing_concepts,
+    discover_tasks,
     select_source_files,
 )
 
@@ -291,14 +293,17 @@ class CourseBuilderTests(unittest.TestCase):
             (root / "README.md").write_text("README content " * 1000, encoding="utf-8")
 
             selected = select_source_files(root)
-            limited = select_source_files(root, max_files=MAX_SOURCE_FILES, max_chars=32)
+            limited = select_source_files(root, max_files=4, max_chars=32)
 
-        self.assertEqual(len(selected), MAX_SOURCE_FILES)
-        self.assertEqual([source.extension for source in selected], [".pde", ".pde", ".py", ".js"])
-        self.assertTrue(all(source.extension != ".md" for source in selected))
-        self.assertLessEqual(len(limited), MAX_SOURCE_FILES)
+        self.assertEqual(len(selected), 5)
+        self.assertEqual(
+            [source.extension for source in selected],
+            [".pde", ".pde", ".py", ".js", ".md"],
+        )
+        self.assertLessEqual(len(limited), 4)
         self.assertLessEqual(sum(len(source.content) for source in limited), 32)
-        self.assertEqual(MAX_SOURCE_CHARS, 4_000)
+        self.assertIsNone(MAX_SOURCE_FILES)
+        self.assertIsNone(MAX_SOURCE_CHARS)
 
     def test_mixed_processing_python_and_javascript_sources_create_lessons(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -430,6 +435,166 @@ class CourseBuilderTests(unittest.TestCase):
         }
         self.assertEqual(set(classic), expected_fields)
         self.assertEqual(set(for_of), expected_fields)
+
+
+class TaskDiscoveryTests(unittest.TestCase):
+    def test_discovers_tasks_recursively_with_readme_txt_and_markdown_statements(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            nested_task = root / "Aufgabe_01"
+            (nested_task / "src" / "nested").mkdir(parents=True)
+            (nested_task / "README.md").write_text(
+                "# Aufgabe 1\nImplementiere die Funktion.",
+                encoding="utf-8",
+            )
+            (nested_task / "src" / "main.py").write_text("def main(): pass", encoding="utf-8")
+            (nested_task / "src" / "nested" / "helper.py").write_text(
+                "def helper(): pass",
+                encoding="utf-8",
+            )
+            (root / "Aufgabe_02.txt").write_text(
+                "Aufgabe 2: Verarbeite eine Liste.",
+                encoding="utf-8",
+            )
+            (root / "Aufgabe_02.py").write_text("values = []", encoding="utf-8")
+            (root / "Challenge_03.markdown").write_text(
+                "# Challenge 3\nSchreibe einen Filter.",
+                encoding="utf-8",
+            )
+            (root / "Challenge_03.js").write_text("function filterItems() {}", encoding="utf-8")
+
+            tasks = discover_tasks(root)
+
+        by_title = {task.title: task for task in tasks}
+        self.assertEqual(set(by_title), {"Aufgabe_01", "Aufgabe_02", "Challenge_03"})
+        self.assertEqual(
+            {source.path for source in by_title["Aufgabe_01"].source_files},
+            {
+                "Aufgabe_01/src/main.py",
+                "Aufgabe_01/src/nested/helper.py",
+            },
+        )
+        self.assertEqual(by_title["Aufgabe_01"].statement_path, "Aufgabe_01/README.md")
+        self.assertEqual(by_title["Aufgabe_02"].statement_path, "Aufgabe_02.txt")
+        self.assertEqual(by_title["Challenge_03"].statement_path, "Challenge_03.markdown")
+
+    def test_groups_multiple_files_into_one_named_task(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "Aufgabe_1.md").write_text("# Aufgabe 1", encoding="utf-8")
+            (root / "Aufgabe_1.py").write_text("def main(): pass", encoding="utf-8")
+            (root / "helper.py").write_text("def helper(): pass", encoding="utf-8")
+            (root / "utils" / "format.py").parent.mkdir()
+            (root / "utils" / "format.py").write_text("def format_value(): pass", encoding="utf-8")
+
+            tasks = discover_tasks(root)
+
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(
+            {source.path for source in tasks[0].source_files},
+            {"Aufgabe_1.py", "helper.py", "utils/format.py"},
+        )
+
+    def test_separates_multiple_tasks_in_one_directory(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "Aufgabe_Sammlung"
+            root.mkdir()
+            for number in (1, 2, 10):
+                (root / f"Aufgabe_{number}.md").write_text(
+                    f"# Aufgabe {number}",
+                    encoding="utf-8",
+                )
+                (root / f"Aufgabe_{number}.py").write_text(
+                    f"value = {number}",
+                    encoding="utf-8",
+                )
+
+            tasks = discover_tasks(root)
+
+        self.assertEqual(len(tasks), 3)
+        self.assertEqual(
+            {
+                task.title: {source.path for source in task.source_files}
+                for task in tasks
+            },
+            {
+                "Aufgabe_1": {"Aufgabe_1.py"},
+                "Aufgabe_2": {"Aufgabe_2.py"},
+                "Aufgabe_10": {"Aufgabe_10.py"},
+            },
+        )
+
+    def test_discovers_at_least_thirty_tasks_and_generates_stable_ids(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            for index in range(1, 31):
+                task_directory = root / f"Task_{index:02}"
+                task_directory.mkdir()
+                (task_directory / "main.py").write_text(
+                    f"value = {index}",
+                    encoding="utf-8",
+                )
+
+            first = discover_tasks(root)
+            second = discover_tasks(root)
+
+        self.assertEqual(len(first), 30)
+        self.assertEqual(
+            [task.task_id for task in first],
+            [task.task_id for task in second],
+        )
+        self.assertEqual(len({task.task_id for task in first}), 30)
+
+    def test_ambiguous_code_requires_manifest_and_manifest_resolves_it(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "Aufgabe_1.md").write_text("# Aufgabe 1", encoding="utf-8")
+            (root / "Aufgabe_2.md").write_text("# Aufgabe 2", encoding="utf-8")
+            (root / "main.py").write_text("def main(): pass", encoding="utf-8")
+
+            with self.assertRaisesRegex(TaskDiscoveryError, "learning_tasks.json"):
+                discover_tasks(root)
+
+            (root / "learning_tasks.json").write_text(
+                json.dumps({
+                    "tasks": [
+                        {
+                            "id": "task-one",
+                            "title": "Aufgabe 1",
+                            "statement": "Aufgabe_1.md",
+                            "files": ["main.py"],
+                        },
+                        {
+                            "id": "task-two",
+                            "title": "Aufgabe 2",
+                            "statement": "Aufgabe_2.md",
+                            "files": [],
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            tasks = discover_tasks(root)
+
+        self.assertEqual([task.task_id for task in tasks], ["task-one", "task-two"])
+        self.assertEqual(tasks[0].source_files[0].path, "main.py")
+
+    def test_readme_heading_is_used_as_an_assignment_statement(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "README.md").write_text(
+                "# Aufgabe: Zahlen summieren\nSummiere alle Eingaben.",
+                encoding="utf-8",
+            )
+            (root / "solution.py").write_text("def sum_values(values): return sum(values)", encoding="utf-8")
+
+            tasks = discover_tasks(root)
+
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0].title, "Aufgabe: Zahlen summieren")
+        self.assertEqual(tasks[0].statement_path, "README.md")
+        self.assertEqual([source.path for source in tasks[0].source_files], ["solution.py"])
 
 
 if __name__ == "__main__":
