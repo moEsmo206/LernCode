@@ -247,6 +247,43 @@ class CourseGenerationPerformanceTests(unittest.IsolatedAsyncioTestCase):
             builder_call.assert_called_once()
             model_call.assert_not_awaited()
 
+    async def test_all_thirty_builder_lessons_are_saved_and_none_is_dropped_silently(self):
+        def lesson(title):
+            return {
+                "title": title, "summary": "s", "content": "c", "example": "e",
+                "exercise": "x", "quiz": "q", "animation_steps": [],
+            }
+
+        complete = {"lessons": [lesson(f"Aufgabe{index:02d}") for index in range(1, 31)]}
+        broken = {"lessons": complete["lessons"][:29] + [lesson("   ")]}
+
+        for built, should_fail in ((complete, False), (broken, True)):
+            with self.subTest(should_fail=should_fail), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                project_root = root / "Code" / "creative-coding-master"
+                project_root.mkdir(parents=True)
+                result_dir = root / "Result"
+                with (
+                    patch.object(main, "ROOT_DIR", root),
+                    patch.object(main, "RESULT_DIR", result_dir),
+                    patch.object(main, "code_root", return_value=project_root),
+                    patch.object(
+                        main,
+                        "load_start_settings",
+                        return_value={"topic": "Creative", "learning_mode": "code"},
+                    ),
+                    patch.object(main, "build_course", Mock(return_value=built)),
+                ):
+                    if should_fail:
+                        with self.assertRaises(main.HTTPException) as raised:
+                            await main.generate_learning(main.GenerateRequest(topic="Creative"))
+                        self.assertIn("30 Lektionen", raised.exception.detail)
+                        self.assertFalse((result_dir / "Creative" / "learning_content.json").exists())
+                    else:
+                        response = await main.generate_learning(main.GenerateRequest(topic="Creative"))
+                        titles = [item["title"] for item in response["content"]["lessons"]]
+                        self.assertEqual(titles, [f"Aufgabe{index:02d}" for index in range(1, 31)])
+
 
 if __name__ == "__main__":
     unittest.main()

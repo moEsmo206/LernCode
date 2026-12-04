@@ -8,6 +8,7 @@ from App.course_builder import (
     MAX_SOURCE_CHARS,
     MAX_SOURCE_FILES,
     SourceFile,
+    TaskDiscoveryError,
     build_course,
     detect_javascript_concepts,
     detect_python_concepts,
@@ -424,6 +425,109 @@ class CourseBuilderTests(unittest.TestCase):
             "JavaScript: for...of-Schleifen — erkannt in loops.js: for (const value of values) {}",
             concepts,
         )
+
+
+class TaskToLessonMappingTests(unittest.TestCase):
+    """Jede erkannte Aufgabe muss genau eine eigene Lektion ergeben."""
+
+    TASK_COUNT = 30
+
+    def build(self, files, encoding="utf-8"):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "projekt"
+            for relative_path, content in files.items():
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(content, bytes):
+                    path.write_bytes(content)
+                else:
+                    path.write_text(content, encoding=encoding)
+            return build_course(root, "Aufgaben")
+
+    def assert_one_lesson_per_task(self, course, expected_titles):
+        lessons = course["lessons"]
+        self.assertEqual(len(lessons), len(expected_titles))
+        self.assertEqual([lesson["title"] for lesson in lessons], expected_titles)
+        task_ids = [lesson["task_id"] for lesson in lessons]
+        self.assertEqual(len(set(task_ids)), len(task_ids))
+        self.assertEqual(set(course["_assessment_specs"]), set(task_ids))
+
+    def numbered(self, prefix):
+        return [f"{prefix}{index:02d}" for index in range(1, self.TASK_COUNT + 1)]
+
+    def test_thirty_task_folders_give_thirty_lessons(self):
+        names = self.numbered("Aufgabe")
+        course = self.build({f"{name}/sketch.pde": "void draw() {}\n" for name in names})
+        self.assert_one_lesson_per_task(course, names)
+
+    def test_collection_folder_named_like_a_task_does_not_merge_tasks(self):
+        for container, prefix in (("Aufgaben", "Aufgabe"), ("Tasks", "task_")):
+            with self.subTest(container=container):
+                names = self.numbered(prefix)
+                files = {f"{container}/{name}/main.py": "x = 1\n" for name in names}
+                files[f"{container}/README.md"] = "Übersicht über alle Aufgaben."
+                course = self.build(files)
+                self.assert_one_lesson_per_task(course, names)
+
+    def test_task_without_usable_code_is_not_skipped(self):
+        names = self.numbered("Aufgabe")
+        files = {f"{name}/sketch.pde": "void draw() {}\n" for name in names[:-3]}
+        files[f"{names[-3]}/README.md"] = "# Aufgabe\nNur die Aufgabenstellung, noch kein Code."
+        files[f"{names[-2]}/sketch.pde"] = ""
+        files[f"{names[-1]}/sketch.pde"] = "// Größe\n".encode("latin-1")
+        course = self.build(files)
+        self.assert_one_lesson_per_task(course, names)
+        readme_only = course["lessons"][-3]
+        self.assertIn("Nur die Aufgabenstellung", readme_only["summary"])
+
+    def test_nested_task_folders_stay_separate_lessons(self):
+        course = self.build({
+            "Aufgabe1/README.md": "Hauptaufgabe",
+            "Aufgabe1/a.pde": "void draw() {}\n",
+            "Aufgabe1/Teil_b/Aufgabe1b/README.md": "Teilaufgabe",
+            "Aufgabe1/Teil_b/Aufgabe1b/b.pde": "void setup() {}\n",
+        })
+        self.assert_one_lesson_per_task(course, ["Aufgabe1", "Aufgabe1b"])
+        outer, inner = course["lessons"]
+        self.assertEqual(outer["summary"], "Hauptaufgabe")
+        self.assertIn("a.pde", outer["example"])
+        self.assertNotIn("b.pde", outer["example"])
+        self.assertEqual(inner["summary"], "Teilaufgabe")
+        self.assertIn("b.pde", inner["example"])
+
+    def test_statement_files_side_by_side_are_matched_to_their_code(self):
+        names = self.numbered("Aufgabe")
+        files = {}
+        for index, name in enumerate(names, start=1):
+            files[f"{name}.md"] = f"Beschreibung {index}"
+            files[f"{name}_loesung.py"] = f"value = {index}\n"
+        course = self.build(files)
+        self.assert_one_lesson_per_task(course, names)
+        for index, lesson in enumerate(course["lessons"], start=1):
+            self.assertEqual(lesson["summary"], f"Beschreibung {index}")
+            self.assertIn(f"value = {index}", lesson["example"])
+            self.assertEqual(lesson["example"].count("_loesung.py:"), 1)
+
+    def test_similar_statement_names_are_not_confused(self):
+        course = self.build({
+            "Aufgabe1.md": "Eins",
+            "Aufgabe11.md": "Elf",
+            "Aufgabe1_loesung.py": "eins = 1\n",
+            "Aufgabe11_loesung.py": "elf = 11\n",
+        })
+        lessons = {lesson["title"]: lesson for lesson in course["lessons"]}
+        self.assertEqual(set(lessons), {"Aufgabe1", "Aufgabe11"})
+        self.assertIn("eins = 1", lessons["Aufgabe1"]["example"])
+        self.assertNotIn("elf = 11", lessons["Aufgabe1"]["example"])
+        self.assertIn("elf = 11", lessons["Aufgabe11"]["example"])
+
+    def test_unassignable_code_next_to_several_statements_is_an_error(self):
+        with self.assertRaises(TaskDiscoveryError):
+            self.build({
+                "Aufgabe1.md": "Eins",
+                "Aufgabe2.md": "Zwei",
+                "helper.py": "x = 1\n",
+            })
 
 
 if __name__ == "__main__":

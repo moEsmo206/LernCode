@@ -611,7 +611,8 @@ async def generate_learning(request: GenerateRequest) -> dict[str, Any]:
         topic,
         mode,
         source_path,
-        expected_lesson_count=None,
+        # Jede Aufgabe ist genau eine Lektion: nichts darf beim Speichern wegfallen.
+        expected_lesson_count=len(built_course.get("lessons", [])),
         source_label="Der regelbasierte Builder",
     )
     content["model"] = "Regelbasiert · offline"

@@ -491,6 +491,30 @@ def _is_task_statement(source_file: SourceFile) -> bool:
     return source_file.extension in STATEMENT_EXTENSIONS and bool(TASK_FILE_MARKER.fullmatch(stem))
 
 
+def _nearest_task_directory(relative_path: str) -> Path | None:
+    return next((parent for parent in Path(relative_path).parents if _is_task_directory(parent)), None)
+
+
+def _statement_for_code(code: SourceFile, statements: list[SourceFile]) -> SourceFile | None:
+    """Ordnet z. B. "Aufgabe01_loesung.py" der Beschreibung "Aufgabe01.md" zu.
+
+    Der Name muss mit dem Beschreibungsnamen beginnen und danach enden oder mit
+    einem Trennzeichen weitergehen, damit "Aufgabe11.py" nicht zu "Aufgabe1.md" passt.
+    Bei mehreren Treffern gewinnt der längste Beschreibungsname.
+    """
+    code_stem = Path(code.path).stem.casefold()
+    best = None
+    for statement in statements:
+        stem = Path(statement.path).stem.casefold()
+        if code_stem != stem and not (
+            code_stem.startswith(stem) and not code_stem[len(stem)].isalnum()
+        ):
+            continue
+        if best is None or len(stem) > len(Path(best.path).stem):
+            best = statement
+    return best
+
+
 def _make_auto_task(
     title: str,
     identity: str,
@@ -520,33 +544,36 @@ def discover_tasks(project_root: Path) -> list[LearningTask]:
     by_path = {item.path: item for item in files}
     code_files = {path: item for path, item in by_path.items() if item.extension in CODE_EXTENSIONS}
     statement_files = {path: item for path, item in by_path.items() if item.extension in STATEMENT_EXTENSIONS}
-    task_directories = sorted(
+
+    # Jede Datei gehört zum nächstgelegenen Aufgabenordner. Auch leere oder nicht
+    # lesbare Dateien zählen, damit eine vorhandene Aufgabe nie still verschwindet.
+    owners = {
+        relative_path: _nearest_task_directory(relative_path)
+        for _, relative_path, _ in _source_candidates(project_root)
+    }
+    marked_directories = {owner for owner in owners.values() if owner is not None}
+    directories_with_code = {
+        owner for path, owner in owners.items()
+        if owner is not None and Path(path).suffix.lower() in CODE_EXTENSIONS
+    }
+    # Ein Ordner, der nur weitere Aufgabenordner enthält (z. B. "Aufgaben/"),
+    # ist ein Sammelordner und keine eigene Aufgabe.
+    task_roots = sorted(
         (
-            Path(path).parent
-            for path, item in code_files.items()
-            if any(_is_task_directory(parent) for parent in (Path(path).parent, *Path(path).parents))
+            directory for directory in marked_directories
+            if directory in directories_with_code
+            or not any(other != directory and other.is_relative_to(directory) for other in marked_directories)
         ),
         key=lambda item: (len(item.parts), item.as_posix().casefold()),
     )
-    task_roots = []
-    for directory in task_directories:
-        marked = next((parent for parent in directory.parents if _is_task_directory(parent)), None)
-        candidate = marked or directory
-        if candidate not in task_roots and not any(candidate.is_relative_to(parent) for parent in task_roots):
-            task_roots.append(candidate)
 
     tasks = []
     claimed_code: set[str] = set()
     claimed_statements: set[str] = set()
     for task_root in task_roots:
-        prefix = task_root.as_posix().rstrip("/") + "/"
-        grouped_code = [
-            item for path, item in code_files.items()
-            if path == task_root.as_posix() or path.startswith(prefix)
-        ]
+        grouped_code = [item for path, item in code_files.items() if owners.get(path) == task_root]
         grouped_statements = [
-            item for path, item in statement_files.items()
-            if path == task_root.as_posix() or path.startswith(prefix)
+            item for path, item in statement_files.items() if owners.get(path) == task_root
         ]
         statement = next(
             (item for item in grouped_statements if Path(item.path).name.casefold() == "readme.md"),
@@ -575,22 +602,20 @@ def discover_tasks(project_root: Path) -> list[LearningTask]:
             item for path, item in code_files.items()
             if Path(path).parent.as_posix() == parent and path not in claimed_code
         ]
-        if len(statements) > 1 and sibling_code:
-            raise TaskDiscoveryError(
-                f"Mehrere Aufgabenbeschreibungen und nicht zugeordneter Code in '{parent}': "
-                + ", ".join(item.path for item in statements + sibling_code)
-                + ". Bitte ordne die Dateien in learning_tasks.json zu."
-            )
+        if len(statements) > 1:
+            assignment = {item.path: _statement_for_code(item, statements) for item in sibling_code}
+            unmatched = [item for item in sibling_code if assignment[item.path] is None]
+            if unmatched:
+                raise TaskDiscoveryError(
+                    f"Mehrere Aufgabenbeschreibungen und nicht zugeordneter Code in '{parent}': "
+                    + ", ".join(item.path for item in unmatched)
+                    + ". Bitte ordne die Dateien in learning_tasks.json zu."
+                )
         for statement in statements:
-            matched = []
             if len(statements) == 1:
                 matched = sibling_code
             else:
-                stem = Path(statement.path).stem.casefold()
-                matched = [
-                    item for item in sibling_code
-                    if Path(item.path).stem.casefold().startswith(stem)
-                ]
+                matched = [item for item in sibling_code if assignment[item.path] is statement]
             tasks.append(_make_auto_task(
                 Path(statement.path).stem,
                 statement.path,
