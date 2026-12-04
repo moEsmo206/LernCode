@@ -14,6 +14,7 @@ from App.course_builder import (
     TaskDiscoveryError,
     validate_course,
     build_course,
+    discover_tasks,
     detect_javascript_concepts,
     detect_python_concepts,
     detect_processing_concepts,
@@ -638,6 +639,128 @@ class LessonStructureTests(unittest.TestCase):
                 with self.assertRaises(CourseValidationError) as raised:
                     validate_course(broken)
                 self.assertIn(expected_message, str(raised.exception))
+
+
+class OneToOneLessonCountTests(unittest.TestCase):
+    """N erkannte Aufgaben ergeben genau N Lektionen: in derselben Reihenfolge,
+    mit derselben ID und nur mit dem eigenen Code."""
+
+    LANGUAGES = (
+        ("sketch.pde", "void draw() {{ int value = {index}; }}\n"),
+        ("main.py", "value = {index}\n"),
+        ("app.js", "const value = {index};\n"),
+    )
+
+    def project(self, files):
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        root = Path(temporary_directory.name) / "projekt"
+        for relative_path, content in files.items():
+            path = root / relative_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        return root
+
+    def task_folders(self, count, container=""):
+        files = {}
+        for index in range(1, count + 1):
+            filename, template = self.LANGUAGES[index % len(self.LANGUAGES)]
+            folder = f"{container}Aufgabe{index:02d}"
+            files[f"{folder}/README.md"] = f"Aufgabe Nummer {index}"
+            files[f"{folder}/{filename}"] = template.format(index=index)
+        return files
+
+    def assert_one_to_one(self, root, expected_count, mode="code"):
+        tasks = discover_tasks(root)
+        course = build_course(root, "Zuordnung", mode)
+        lessons = course["lessons"]
+        self.assertEqual(len(tasks), expected_count)
+        self.assertEqual(len(lessons), expected_count)
+        self.assertEqual([lesson["task_id"] for lesson in lessons], [task.task_id for task in tasks])
+        self.assertEqual([lesson["title"] for lesson in lessons], [task.title for task in tasks])
+        self.assertEqual([lesson["order"] for lesson in lessons], list(range(1, expected_count + 1)))
+        self.assertEqual(len({lesson["task_id"] for lesson in lessons}), expected_count)
+        self.assertEqual(list(course["_assessment_specs"]), [task.task_id for task in tasks])
+        for task, lesson in zip(tasks, lessons):
+            self.assertEqual(
+                [item["path"] for item in lesson["code_context"]],
+                [source.path for source in task.source_files],
+            )
+        return course
+
+    def test_task_count_equals_lesson_count_for_different_sizes(self):
+        for count in (1, 2, 3, 10, 29, 30, 31):
+            with self.subTest(count=count):
+                self.assert_one_to_one(self.project(self.task_folders(count)), count)
+
+    def test_thirty_tasks_keep_their_own_statement_and_code(self):
+        course = self.assert_one_to_one(self.project(self.task_folders(30)), 30)
+        for index, lesson in enumerate(course["lessons"], start=1):
+            self.assertEqual(lesson["title"], f"Aufgabe{index:02d}")
+            self.assertEqual(lesson["statement"]["text"], f"Aufgabe Nummer {index}")
+            self.assertEqual(len(lesson["code_context"]), 1)
+            self.assertIn(f"value = {index}", lesson["code_context"][0]["content"])
+            source = lesson["code_context"][0]
+            self.assertEqual(lesson["example"], f"{source['path']}:\n{source['content'].strip()}")
+
+    def test_thirty_tasks_in_theory_mode(self):
+        self.assert_one_to_one(self.project(self.task_folders(30)), 30, mode="theory")
+
+    def test_thirty_tasks_spread_over_several_collection_folders(self):
+        files = {}
+        for container, first in (("Woche1", 1), ("Woche2", 11), ("Aufgaben", 21)):
+            for index in range(first, first + 10):
+                files[f"{container}/Aufgabe{index:02d}/main.py"] = f"value = {index}\n"
+        course = self.assert_one_to_one(self.project(files), 30)
+        self.assertEqual(
+            sorted(lesson["title"] for lesson in course["lessons"]),
+            [f"Aufgabe{index:02d}" for index in range(1, 31)],
+        )
+
+    def test_ambiguous_code_outside_task_folders_is_reported_not_merged(self):
+        root = self.project({
+            "Aufgabe1/c.py": "z = 3\n",
+            "Woche1/a.py": "x = 1\n",
+            "Woche2/b.py": "y = 2\n",
+        })
+        with self.assertRaises(TaskDiscoveryError):
+            build_course(root, "Zuordnung")
+
+    def test_tasks_with_the_same_folder_name_stay_separate(self):
+        root = self.project({
+            "Woche1/Aufgabe1/main.py": "eins = 1\n",
+            "Woche2/Aufgabe1/main.py": "zwei = 2\n",
+        })
+        course = self.assert_one_to_one(root, 2)
+        self.assertEqual([lesson["title"] for lesson in course["lessons"]], ["Aufgabe1", "Aufgabe1"])
+        self.assertIn("eins = 1", course["lessons"][0]["example"])
+        self.assertIn("zwei = 2", course["lessons"][1]["example"])
+
+    def test_thirty_manifest_tasks_give_thirty_lessons_in_manifest_order(self):
+        files = {}
+        entries = []
+        for index in range(30, 0, -1):
+            files[f"src/loesung_{index:02d}.py"] = f"value = {index}\n"
+            entries.append({
+                "id": f"aufgabe-{index:02d}",
+                "title": f"Manifest-Aufgabe {index}",
+                "statement_text": f"Beschreibung {index}",
+                "files": [f"src/loesung_{index:02d}.py"],
+            })
+        files["learning_tasks.json"] = json.dumps({"tasks": entries})
+        course = self.assert_one_to_one(self.project(files), 30)
+        self.assertEqual(
+            [lesson["task_id"] for lesson in course["lessons"]],
+            [f"aufgabe-{index:02d}" for index in range(30, 0, -1)],
+        )
+        for lesson, index in zip(course["lessons"], range(30, 0, -1)):
+            self.assertEqual(lesson["statement"]["text"], f"Beschreibung {index}")
+            self.assertEqual(lesson["code_context"][0]["content"], f"value = {index}\n")
+
+    def test_project_without_task_folders_is_exactly_one_lesson(self):
+        root = self.project({"sketch.pde": "void draw() {}\n", "helper.pde": "void setup() {}\n"})
+        course = self.assert_one_to_one(root, 1)
+        self.assertEqual(len(course["lessons"][0]["code_context"]), 2)
 
 
 if __name__ == "__main__":

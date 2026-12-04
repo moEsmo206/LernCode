@@ -313,5 +313,49 @@ class CourseGenerationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(titles, [f"Aufgabe{index:02d}" for index in range(1, 31)])
 
 
+    async def test_thirty_real_tasks_end_up_as_thirty_saved_lessons(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            project_root = root / "Code" / "kurs"
+            for index in range(1, 31):
+                task = project_root / "Aufgaben" / f"Aufgabe{index:02d}"
+                task.mkdir(parents=True)
+                (task / "README.md").write_text(f"Aufgabe {index}", encoding="utf-8")
+                (task / "main.py").write_text(f"value = {index}\n", encoding="utf-8")
+            result_dir = root / "Result"
+            with (
+                patch.object(main, "ROOT_DIR", root),
+                patch.object(main, "RESULT_DIR", result_dir),
+                patch.object(main, "code_root", return_value=project_root),
+                patch.object(
+                    main,
+                    "load_start_settings",
+                    return_value={"topic": "Dreissig", "learning_mode": "code"},
+                ),
+            ):
+                response = await main.generate_learning(main.GenerateRequest(topic="Dreissig"))
+                reloaded = main.get_learning("Dreissig")
+
+            expected_titles = [f"Aufgabe{index:02d}" for index in range(1, 31)]
+            for content in (response["content"], reloaded):
+                lessons = content["lessons"]
+                self.assertEqual([lesson["title"] for lesson in lessons], expected_titles)
+                self.assertEqual([lesson["order"] for lesson in lessons], list(range(1, 31)))
+                self.assertEqual(len({lesson["task_id"] for lesson in lessons}), 30)
+
+            saved = json.loads((result_dir / "Dreissig" / "learning_content.json").read_text(encoding="utf-8"))
+            archives = list((root / "lerninhaltGen").glob("*/learning_content.json"))
+            self.assertEqual(len(archives), 1)
+            self.assertEqual(json.loads(archives[0].read_text(encoding="utf-8")), saved)
+            self.assertEqual(len(saved["lessons"]), 30)
+            for index, lesson in enumerate(saved["lessons"], start=1):
+                self.assertEqual(lesson["statement"]["text"], f"Aufgabe {index}")
+                self.assertEqual(lesson["code_context"][0]["content"], f"value = {index}\n")
+
+            specs = json.loads(
+                (root / "Musterloesungen" / "Dreissig" / "assessment_specs.json").read_text(encoding="utf-8")
+            )["specs"]
+            self.assertEqual(list(specs), [lesson["task_id"] for lesson in saved["lessons"]])
+
 if __name__ == "__main__":
     unittest.main()
