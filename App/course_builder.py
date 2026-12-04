@@ -1131,58 +1131,284 @@ def _automatic_knowledge_test(
     }
 
 
-def _programming_tasks(task: LearningTask) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+KNOWLEDGE_CATEGORIES = {
+    "theory": "Konzept",
+    "code_understanding": "Syntax",
+    "programming_logic": "Ablauf",
+}
+CHECK_KINDS = {"not_empty", "min_lines", "syntax", "concept", "contains", "regex"}
+MAX_SUBMISSION_CHARS = 100_000
+_LANGUAGE_DETECTION = {
+    "python": (".py", detect_python_concepts, PYTHON_TEMPLATES, "Python"),
+    "processing": (".pde", detect_processing_concepts, TEMPLATES, "Processing"),
+    "javascript": (".js", detect_javascript_concepts, JAVASCRIPT_TEMPLATES, "JavaScript"),
+}
+_CONTROL_CONCEPTS = ("conditions", "for_loops", "for_each_loops", "while_loops")
+
+
+def _task_language(task: LearningTask) -> str:
+    for source in task.source_files:
+        language = LANGUAGE_BY_EXTENSION.get(source.extension, "")
+        if language in _LANGUAGE_DETECTION:
+            return language
+    return ""
+
+
+def _concept_check(language: str, concept: str, points: int = 2) -> dict[str, Any]:
+    label = _LANGUAGE_DETECTION[language][2][concept]["title"].split(": ", 1)[-1]
+    return {
+        "id": f"concept-{concept}",
+        "kind": "concept",
+        "concept": concept,
+        "description": f"Die Lösung verwendet {label}.",
+        "points": points,
+    }
+
+
+def _default_checks(index: int, language: str, concept_names: list[str]) -> list[dict[str, Any]]:
+    """Automatisch prüfbare Kriterien für eine generierte Programmieraufgabe."""
+    checks: list[dict[str, Any]] = [{
+        "id": "not-empty",
+        "kind": "not_empty",
+        "description": "Die Lösung enthält ausführbaren Code (nicht nur Kommentare).",
+        "points": 1,
+    }]
+    if language:
+        checks.append({
+            "id": "syntax",
+            "kind": "syntax",
+            "description": "Der Code ist syntaktisch vollständig (Klammern bzw. Python-Syntax).",
+            "points": 1,
+        })
+    # Lehrreiche Bausteine (Schleifen, Bedingungen, Funktionen …) zuerst, Rahmen wie setup()/draw() zuletzt.
+    priority = (*_CONTROL_CONCEPTS, "functions", "classes", "arrays", "lists", "setup", "draw", "variables")
+    ordered = sorted(dict.fromkeys(concept_names), key=lambda name: priority.index(name) if name in priority else len(priority))
+    main_concepts = [name for name in ordered if name not in {"variables", "setup", "draw"}] or ordered
+    if index == 1:
+        required = main_concepts[:2]
+    else:
+        # Randfälle und zusätzliche Prüfungen brauchen eine Bedingung.
+        required = ["conditions"] + [name for name in main_concepts if name != "conditions"][:1]
+    if language and required:
+        checks.extend(_concept_check(language, name) for name in dict.fromkeys(required))
+    else:
+        checks.append({
+            "id": "min-lines",
+            "kind": "min_lines",
+            "value": 3,
+            "description": "Die Lösung umfasst mindestens 3 Codezeilen.",
+            "points": 2,
+        })
+    return checks
+
+
+def _custom_checks(task: LearningTask, language: str, raw_checks: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_checks, list) or not raw_checks:
+        raise TaskDiscoveryError(f"Programmieraufgabe in {task.title} benötigt eine nichtleere checks-Liste.")
+    checks = []
+    for index, item in enumerate(raw_checks, start=1):
+        if not isinstance(item, dict):
+            raise TaskDiscoveryError(f"Ungültiges Prüfkriterium in {task.title}.")
+        kind = item.get("kind")
+        points = item.get("points", 1)
+        description = item.get("description")
+        check = {
+            "id": str(item.get("id") or f"check-{index}"),
+            "kind": kind,
+            "description": description.strip() if isinstance(description, str) else "",
+            "points": points,
+        }
+        if kind not in CHECK_KINDS or isinstance(points, bool) or not isinstance(points, int) or points < 1:
+            raise TaskDiscoveryError(f"Ungültiges Prüfkriterium {check['id']} in {task.title}.")
+        if kind == "concept":
+            concept = item.get("concept")
+            if language not in _LANGUAGE_DETECTION or concept not in _LANGUAGE_DETECTION[language][2]:
+                raise TaskDiscoveryError(f"Unbekanntes Konzept {concept!r} in {task.title}.")
+            check = {**_concept_check(language, concept, points), **{k: v for k, v in check.items() if v}}
+            check["concept"] = concept
+        elif kind == "syntax" and language not in _LANGUAGE_DETECTION:
+            raise TaskDiscoveryError(f"Syntaxprüfung braucht eine bekannte Sprache in {task.title}.")
+        elif kind == "min_lines":
+            value = item.get("value")
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise TaskDiscoveryError(f"min_lines braucht eine positive Zahl in {task.title}.")
+            check["value"] = value
+        elif kind in {"contains", "regex"}:
+            value = item.get("value")
+            if not isinstance(value, str) or not value or len(value) > 500:
+                raise TaskDiscoveryError(f"{kind} braucht einen Text (max. 500 Zeichen) in {task.title}.")
+            if kind == "regex":
+                try:
+                    re.compile(value)
+                except re.error as exc:
+                    raise TaskDiscoveryError(f"Ungültiger regulärer Ausdruck in {task.title}: {exc}") from exc
+            check["value"] = value
+        if not check["description"]:
+            raise TaskDiscoveryError(f"Prüfkriterium {check['id']} in {task.title} braucht eine Beschreibung.")
+        checks.append(check)
+    if len({check["id"] for check in checks}) != len(checks):
+        raise TaskDiscoveryError(f"Doppelte Prüfkriterien-ID in {task.title}.")
+    return checks
+
+
+def _public_programming_task(
+    task_id: str, prompt: str, language: str, starter_code: str, checks: list[dict[str, Any]]
+) -> dict[str, Any]:
+    return {
+        "id": task_id,
+        "prompt": prompt,
+        "language": language,
+        "starter_code": starter_code,
+        # Die Kriterien sind sichtbar (strukturierte Auswertung); wie sie geprüft
+        # werden, steht nur in den privaten Prüfungsdaten.
+        "criteria": [
+            {"id": check["id"], "description": check["description"], "points": check["points"]}
+            for check in checks
+        ],
+        "max_points": sum(check["points"] for check in checks),
+    }
+
+
+def _programming_tasks(
+    task: LearningTask,
+    concepts: list[dict[str, str]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    source_language = _task_language(task)
     if task.custom_programming_tasks:
         public_tasks = []
         private_tasks = []
         for index, item in enumerate(task.custom_programming_tasks, start=1):
             if not isinstance(item, dict):
                 raise TaskDiscoveryError(f"Ungültige Programmieraufgabe in {task.title}.")
+            if "test_cases" in item or "rubric" in item:
+                raise TaskDiscoveryError(
+                    f"test_cases/rubric werden nicht unterstützt, bitte checks verwenden: {task.title}"
+                )
             prompt = item.get("prompt")
             if not isinstance(prompt, str) or not prompt.strip():
                 raise TaskDiscoveryError(f"Programmieraufgabe ohne Aufgabenbeschreibung in {task.title}.")
             task_id = str(item.get("id") or f"practice-{index}")
-            public_tasks.append({
-                "id": task_id,
-                "prompt": prompt.strip(),
-                "language": str(item.get("language", "")),
-                "starter_code": str(item.get("starter_code", "")),
-            })
-            private_tasks.append({
-                "id": task_id,
-                "test_cases": item.get("test_cases", []),
-                "rubric": item.get("rubric", []),
-            })
+            language = str(item.get("language") or source_language)
+            if "checks" in item:
+                checks = _custom_checks(task, language, item["checks"])
+            else:
+                concept_names = [c["name"] for c in concepts if c["language"].lower() == language]
+                checks = _default_checks(index, language if language in _LANGUAGE_DETECTION else "", concept_names)
+            public_tasks.append(_public_programming_task(
+                task_id, prompt.strip(), language, str(item.get("starter_code", "")), checks
+            ))
+            private_tasks.append({"id": task_id, "language": language, "checks": checks})
         return public_tasks, private_tasks
 
-    source_language = next(
-        (
-            {"py": "python", "js": "javascript", "pde": "processing"}.get(
-                source.extension.lstrip("."), ""
-            )
-            for source in task.source_files
-            if source.extension in {".py", ".js", ".pde"}
-        ),
-        "",
-    )
     statement = task.statement.strip() or task.title
     prompts = [
         f"Setze die ursprüngliche Anforderung um: {statement}",
         f"Ergänze einen nachvollziehbaren Randfall für die Anforderung: {statement}",
         f"Erweitere die Lösung um eine zusätzliche Prüfung, die direkt aus dieser Aufgabe folgt: {statement}",
     ]
+    concept_names = [c["name"] for c in concepts if c["language"].lower() == source_language]
+    public_tasks = []
+    private_tasks = []
+    for index in range(1, task.practice_count + 1):
+        checks = _default_checks(index, source_language, concept_names)
+        public_tasks.append(_public_programming_task(
+            f"practice-{index}", prompts[index - 1], source_language, "", checks
+        ))
+        private_tasks.append({"id": f"practice-{index}", "language": source_language, "checks": checks})
+    return public_tasks, private_tasks
+
+
+def _code_lines(language: str, code: str) -> list[str]:
+    """Nicht-leere Codezeilen ohne reine Kommentarzeilen."""
+    if language == "python":
+        return [line.strip() for line in code.splitlines() if line.strip() and not line.strip().startswith("#")]
+    masked = _mask_javascript_non_code(code) if language == "javascript" else _strip_comments_and_strings(code)
     return [
-        {
-            "id": f"practice-{index}",
-            "prompt": prompts[index - 1],
-            "language": source_language,
-            "starter_code": "",
-        }
-        for index in range(1, task.practice_count + 1)
-    ], [
-        {"id": f"practice-{index}", "test_cases": [], "rubric": []}
-        for index in range(1, task.practice_count + 1)
+        raw.strip()
+        for raw, searchable in zip(code.splitlines(), masked.splitlines())
+        if searchable.strip()
     ]
+
+
+def _brackets_balanced(text: str) -> bool:
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack: list[str] = []
+    for char in text:
+        if char in "([{":
+            stack.append(char)
+        elif char in pairs:
+            if not stack or stack.pop() != pairs[char]:
+                return False
+    return not stack
+
+
+def _syntax_ok(language: str, code: str) -> bool:
+    if language == "python":
+        try:
+            ast.parse(code)
+        except (SyntaxError, ValueError):
+            return False
+        return True
+    if language == "javascript":
+        return _brackets_balanced(_mask_javascript_non_code(code))
+    return _brackets_balanced(_strip_comments_and_strings(code))
+
+
+def grade_programming_submission(language: str, checks: list[dict[str, Any]], code: str) -> dict[str, Any]:
+    """Bewertet eingereichten Code statisch anhand der Prüfkriterien.
+
+    Der Code wird nie ausgeführt; geprüft werden Inhalt, Syntax und erkannte Konzepte.
+    """
+    if len(code) > MAX_SUBMISSION_CHARS:
+        raise ValueError(f"Der Code ist zu lang (höchstens {MAX_SUBMISSION_CHARS} Zeichen).")
+    lines = _code_lines(language, code)
+    detected: set[str] = set()
+    if language in _LANGUAGE_DETECTION and lines:
+        extension, detector, _, _ = _LANGUAGE_DETECTION[language]
+        detected = set(detector([SourceFile(f"loesung{extension}", extension, code)]))
+    results = []
+    for check in checks:
+        kind = check.get("kind")
+        if kind == "not_empty":
+            passed = bool(lines)
+        elif kind == "min_lines":
+            passed = len(lines) >= int(check.get("value", 1))
+        elif kind == "syntax":
+            passed = bool(lines) and _syntax_ok(language, code)
+        elif kind == "concept":
+            passed = check.get("concept") in detected
+        elif kind == "contains":
+            passed = str(check.get("value", "")) in code
+        elif kind == "regex":
+            passed = re.search(str(check.get("value", "")), code, re.MULTILINE) is not None
+        else:
+            raise ValueError(f"Unbekannte Prüfart: {kind!r}")
+        max_points = check.get("points", 1)
+        results.append({
+            "check_id": check.get("id"),
+            "description": check.get("description", ""),
+            "passed": passed,
+            "points": max_points if passed else 0,
+            "max_points": max_points,
+        })
+    return {
+        "score": sum(item["points"] for item in results),
+        "max_score": sum(item["max_points"] for item in results),
+        "results": results,
+    }
+
+
+def _assessment_overview(
+    knowledge_test: list[dict[str, Any]],
+    programming_tasks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    knowledge_points = sum(question.get("points", 1) for question in knowledge_test)
+    programming_points = sum(item["max_points"] for item in programming_tasks)
+    return {
+        "knowledge_test": {"questions": len(knowledge_test), "max_points": knowledge_points},
+        "programming_tasks": {"tasks": len(programming_tasks), "max_points": programming_points},
+        "max_points": knowledge_points + programming_points,
+    }
 
 
 def build_course(
@@ -1205,7 +1431,10 @@ def build_course(
         knowledge_test, private_answers = _automatic_knowledge_test(task, concepts)
         if not task.custom_knowledge_test:
             knowledge_test, private_answers = _neutral_option_ids(task.task_id, knowledge_test, private_answers)
-        programming_tasks, private_programming_tasks = _programming_tasks(task)
+        # Die Programmieraufgaben werden immer am erkannten Code geprüft, auch im Theorie-Modus.
+        programming_tasks, private_programming_tasks = _programming_tasks(
+            task, concepts if mode == "code" else _task_concepts(task)
+        )
         sections = _learning_sections(task, concepts)
         code_examples = [
             f"{source.path}:\n{source.content.strip()}"
@@ -1241,6 +1470,7 @@ def build_course(
             "sections": sections,
             "knowledge_test": knowledge_test,
             "programming_tasks": programming_tasks,
+            "assessment": _assessment_overview(knowledge_test, programming_tasks),
         })
         assessment_specs[task.task_id] = {
             "knowledge_test": private_answers,
@@ -1306,6 +1536,27 @@ def _neutral_option_ids(
 
 def _non_empty_string(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _programming_task_problems(task: dict[str, Any], spec: Any) -> list[str]:
+    criteria = task.get("criteria")
+    if not isinstance(criteria, list) or not criteria:
+        return ["hat keine Bewertungskriterien."]
+    if not isinstance(spec, dict) or not isinstance(spec.get("checks"), list):
+        return ["hat keine automatische Prüfung."]
+    checks = {check.get("id"): check for check in spec["checks"] if isinstance(check, dict)}
+    problems = []
+    if [item.get("id") for item in criteria if isinstance(item, dict)] != list(checks) or len(checks) != len(criteria):
+        problems.append("hat Kriterien, die nicht zu den Prüfungsdaten passen.")
+    for check in checks.values():
+        points = check.get("points")
+        if check.get("kind") not in CHECK_KINDS or isinstance(points, bool) or not isinstance(points, int) or points < 1:
+            problems.append(f"hat ein ungültiges Prüfkriterium {check.get('id')!r}.")
+    if task.get("max_points") != sum(
+        item.get("points", 0) for item in criteria if isinstance(item, dict)
+    ):
+        problems.append("hat eine falsche Höchstpunktzahl.")
+    return problems
 
 
 def validate_course(course: dict[str, Any]) -> None:
@@ -1378,6 +1629,10 @@ def validate_course(course: dict[str, Any]) -> None:
                 options = question.get("options")
                 option_ids = {option.get("id") for option in options or [] if isinstance(option, dict)}
                 answer = answers.get(question.get("id")) if isinstance(answers, dict) else None
+                if question.get("category") not in KNOWLEDGE_CATEGORIES:
+                    problems.append(
+                        f"{name}: Frage {question.get('id')!r} gehört zu keiner Kategorie (Konzept, Ablauf, Syntax)."
+                    )
                 if not _non_empty_string(question.get("question")) or not isinstance(options, list) or len(options) < 2:
                     problems.append(f"{name}: Frage {question.get('id')!r} hat keinen Text oder zu wenige Antworten.")
                 elif not isinstance(answer, dict) or answer.get("correct_option") not in option_ids:
@@ -1396,6 +1651,26 @@ def validate_course(course: dict[str, Any]) -> None:
                 problems.append(f"{name}: Programmieraufgabe ohne Aufgabentext.")
             if set(practice_ids) != spec_ids:
                 problems.append(f"{name}: Programmieraufgaben und Prüfungsdaten passen nicht zusammen.")
+            specs_by_id = {item.get("id"): item for item in practice_specs if isinstance(item, dict)}
+            for item in practice:
+                if not isinstance(item, dict):
+                    continue
+                problems.extend(
+                    f"{name}: Programmieraufgabe {item.get('id')!r} {problem}"
+                    for problem in _programming_task_problems(item, specs_by_id.get(item.get("id")))
+                )
+
+        assessment = lesson.get("assessment")
+        if (
+            isinstance(questions, list) and isinstance(practice, list)
+            and all(isinstance(item, dict) for item in questions + practice)
+        ):
+            try:
+                expected = _assessment_overview(questions, practice)
+            except (KeyError, TypeError):
+                expected = None
+            if assessment != expected:
+                problems.append(f"{name}: Prüfungsübersicht (assessment) fehlt oder passt nicht zu den Prüfungsteilen.")
 
     if set(specs) != seen_ids:
         problems.append("Prüfungsdaten gehören zu Aufgaben, die keine Lektion haben.")

@@ -89,6 +89,7 @@ class CourseGenerationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "title", "summary", "content", "example", "exercise", "quiz", "animation_steps",
                         "task_id", "order", "statement", "code_context", "knowledge_test", "programming_tasks",
+                        "assessment",
                     },
                 )
                 self.assertEqual(saved_lesson["order"], 1)

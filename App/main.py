@@ -18,12 +18,12 @@ import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from App.course_builder import build_course
+from App.course_builder import MAX_SUBMISSION_CHARS, build_course, grade_programming_submission
 
 # Felder, die jede gespeicherte Lektion zusätzlich enthält. Musterlösungen
 # (_assessment_specs) gehören bewusst nicht dazu.
 LESSON_STRUCTURE_FIELDS = (
-    "task_id", "order", "statement", "code_context", "knowledge_test", "programming_tasks",
+    "task_id", "order", "statement", "code_context", "knowledge_test", "programming_tasks", "assessment",
 )
 
 
@@ -118,6 +118,13 @@ class KnowledgeTestRequest(BaseModel):
     topic: str = Field(min_length=1, max_length=120)
     lesson_index: int = Field(ge=0)
     answers: dict[str, str] = Field(default_factory=dict, max_length=50)
+
+
+class ProgrammingTaskRequest(BaseModel):
+    topic: str = Field(min_length=1, max_length=120)
+    lesson_index: int = Field(ge=0)
+    task_id: str = Field(min_length=1, max_length=120)
+    code: str = Field(default="", max_length=MAX_SUBMISSION_CHARS)
 
 
 class CloseRequest(BaseModel):
@@ -780,27 +787,69 @@ def grade_knowledge_test(
     }
 
 
-@app.post("/api/learning/knowledge-test")
-def check_knowledge_test(request: KnowledgeTestRequest) -> dict[str, Any]:
-    path = archived_learning_content_path(request.topic) or learning_content_path(request.topic)
+SPECS_MISMATCH = "Die gespeicherten Musterlösungen passen nicht zu diesem Kurs. Bitte den Kurs neu generieren."
+
+
+def load_lesson(topic: str, lesson_index: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    path = archived_learning_content_path(topic) or learning_content_path(topic)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Lerninhalt für dieses Thema nicht gefunden.")
     content = json.loads(path.read_text(encoding="utf-8"))
     lessons = content.get("lessons", [])
-    if request.lesson_index >= len(lessons):
+    if lesson_index >= len(lessons):
         raise HTTPException(status_code=400, detail="Ungültige Lektion.")
-    lesson = lessons[request.lesson_index]
+    return content, lessons[lesson_index]
+
+
+def lesson_assessment_result(lesson: dict[str, Any], lesson_index: int, progress_data: dict[str, Any]) -> dict[str, Any]:
+    """Fasst Wissenstest und Programmieraufgaben einer Lektion zu einem Ergebnis zusammen."""
+    key = str(lesson_index)
+    overview = lesson.get("assessment") or {}
+    knowledge = progress_data.get("knowledge_tests", {}).get(key)
+    knowledge_max = overview.get("knowledge_test", {}).get("max_points", 0)
+    tasks = [item for item in lesson.get("programming_tasks", []) if isinstance(item, dict)]
+    submissions = progress_data.get("programming_tasks", {}).get(key, {})
+    done = [item["id"] for item in tasks if item.get("id") in submissions]
+    knowledge_score = knowledge.get("score", 0) if isinstance(knowledge, dict) else 0
+    programming_score = sum(submissions[task_id].get("score", 0) for task_id in done)
+    programming_max = overview.get("programming_tasks", {}).get(
+        "max_points", sum(item.get("max_points", 0) for item in tasks)
+    )
+    return {
+        "knowledge_test": {
+            "score": knowledge_score,
+            "max_score": knowledge_max,
+            "done": isinstance(knowledge, dict),
+        },
+        "programming_tasks": {
+            "score": programming_score,
+            "max_score": programming_max,
+            "done": len(done),
+            "total": len(tasks),
+        },
+        "score": knowledge_score + programming_score,
+        "max_score": knowledge_max + programming_max,
+        "complete": isinstance(knowledge, dict) and len(done) == len(tasks),
+    }
+
+
+def lesson_specs(topic: str, content: dict[str, Any], lesson: dict[str, Any]) -> dict[str, Any]:
+    specs = load_assessment_specs(topic, content)
+    result = specs.get(lesson["task_id"])
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=409, detail=SPECS_MISMATCH)
+    return result
+
+
+@app.post("/api/learning/knowledge-test")
+def check_knowledge_test(request: KnowledgeTestRequest) -> dict[str, Any]:
+    content, lesson = load_lesson(request.topic, request.lesson_index)
     questions = lesson.get("knowledge_test")
     if not isinstance(questions, list) or not questions or not lesson.get("task_id"):
         raise HTTPException(status_code=400, detail="Diese Lektion hat keinen Wissenstest.")
-    specs = load_assessment_specs(request.topic, content)
-    lesson_specs = specs.get(lesson["task_id"])
-    solutions = lesson_specs.get("knowledge_test") if isinstance(lesson_specs, dict) else None
+    solutions = lesson_specs(request.topic, content, lesson).get("knowledge_test")
     if not isinstance(solutions, dict):
-        raise HTTPException(
-            status_code=409,
-            detail="Die gespeicherten Musterlösungen passen nicht zu diesem Kurs. Bitte den Kurs neu generieren.",
-        )
+        raise HTTPException(status_code=409, detail=SPECS_MISMATCH)
     evaluation = grade_knowledge_test(questions, solutions, request.answers)
     checked_at = datetime.now().astimezone().isoformat(timespec="seconds")
     progress_data = read_learning_progress(request.topic)
@@ -811,7 +860,49 @@ def check_knowledge_test(request: KnowledgeTestRequest) -> dict[str, Any]:
     }
     progress_data["last_activity"] = checked_at
     write_json_atomic(learning_progress_path(request.topic), progress_data)
-    return {**evaluation, "checked_at": checked_at}
+    return {
+        **evaluation,
+        "checked_at": checked_at,
+        "lesson_result": lesson_assessment_result(lesson, request.lesson_index, progress_data),
+    }
+
+
+@app.post("/api/learning/programming-task")
+def check_programming_task(request: ProgrammingTaskRequest) -> dict[str, Any]:
+    """Wertet eine Programmieraufgabe automatisch aus. Der Code wird dabei nicht ausgeführt."""
+    content, lesson = load_lesson(request.topic, request.lesson_index)
+    tasks = lesson.get("programming_tasks")
+    if not isinstance(tasks, list) or not lesson.get("task_id") or not any(
+        isinstance(item, dict) and item.get("criteria") for item in tasks
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Diese Lektion hat keine automatisch auswertbaren Programmieraufgaben. Bitte den Kurs neu generieren.",
+        )
+    if not any(isinstance(item, dict) and item.get("id") == request.task_id for item in tasks):
+        raise HTTPException(status_code=400, detail=f"Unbekannte Programmieraufgabe: {request.task_id}")
+    task_specs = lesson_specs(request.topic, content, lesson).get("programming_tasks")
+    spec = next(
+        (item for item in task_specs or [] if isinstance(item, dict) and item.get("id") == request.task_id),
+        None,
+    )
+    if not isinstance(spec, dict) or not isinstance(spec.get("checks"), list):
+        raise HTTPException(status_code=409, detail=SPECS_MISMATCH)
+    try:
+        evaluation = grade_programming_submission(str(spec.get("language", "")), spec["checks"], request.code)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=SPECS_MISMATCH) from exc
+    checked_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    progress_data = read_learning_progress(request.topic)
+    lesson_progress = progress_data.setdefault("programming_tasks", {}).setdefault(str(request.lesson_index), {})
+    lesson_progress[request.task_id] = {"code": request.code, **evaluation, "checked_at": checked_at}
+    progress_data["last_activity"] = checked_at
+    write_json_atomic(learning_progress_path(request.topic), progress_data)
+    return {
+        **evaluation,
+        "checked_at": checked_at,
+        "lesson_result": lesson_assessment_result(lesson, request.lesson_index, progress_data),
+    }
 
 
 @app.post("/api/session/close")

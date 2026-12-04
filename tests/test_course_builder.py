@@ -240,7 +240,7 @@ class JavaScriptConceptDetectionTests(unittest.TestCase):
 
 LESSON_FIELDS = {
     "task_id", "order", "statement", "code_context", "title", "summary", "content", "example", "exercise", "quiz",
-    "animation_steps", "sections", "knowledge_test", "programming_tasks",
+    "animation_steps", "sections", "knowledge_test", "programming_tasks", "assessment",
 }
 
 
