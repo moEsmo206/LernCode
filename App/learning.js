@@ -14,6 +14,7 @@
   let completedLessons = [];
   let answers = {};
   let feedback = {};
+  let knowledgeTests = {};
   let animationTimer = null;
   let animationIndex = 0;
   let animationPlaying = true;
@@ -158,6 +159,7 @@
     completedLessons = saved.completed_lessons || [];
     answers = saved.answers || {};
     feedback = saved.feedback || {};
+    knowledgeTests = saved.knowledge_tests || {};
     topicInput.value = learning.topic;
     window.dispatchEvent(new CustomEvent("learning-topic-selected", { detail: learning.topic }));
     setupView.classList.add("hidden");
@@ -241,7 +243,97 @@
     $("#lesson-finish").textContent = completedLessons.includes(currentLesson) ? "Als offen markieren" : "Als verstanden markieren";
     $("#animation-panel").classList.toggle("hidden", content.mode !== "theory");
     renderAnimation(lesson.animation_steps || []);
+    renderKnowledgeTest(lesson);
     renderLessonList();
+  }
+
+  function renderKnowledgeTest(lesson) {
+    const section = $("#knowledge-test");
+    const container = $("#knowledge-test-questions");
+    const questions = Array.isArray(lesson.knowledge_test) ? lesson.knowledge_test : [];
+    container.replaceChildren();
+    $("#knowledge-test-status").textContent = "";
+    section.classList.toggle("hidden", !questions.length);
+    if (!questions.length) return;
+
+    const saved = knowledgeTests[String(currentLesson)];
+    const results = new Map((saved?.results || []).map((item) => [item.question_id, item]));
+    questions.forEach((question, index) => {
+      const result = results.get(question.id);
+      const fieldset = document.createElement("fieldset");
+      fieldset.className = "knowledge-question";
+      fieldset.dataset.questionId = question.id;
+      if (result) fieldset.classList.add(result.correct ? "is-correct" : "is-wrong");
+      const legend = document.createElement("legend");
+      legend.textContent = `${index + 1}. ${question.question}`;
+      fieldset.append(legend);
+      if (question.source_example) {
+        const example = document.createElement("pre");
+        example.textContent = question.source_example;
+        fieldset.append(example);
+      }
+      for (const option of question.options || []) {
+        const label = document.createElement("label");
+        label.className = "knowledge-option";
+        const input = document.createElement("input");
+        input.type = "radio";
+        input.name = `knowledge-${currentLesson}-${question.id}`;
+        input.value = option.id;
+        input.checked = saved?.answers?.[question.id] === option.id;
+        const text = document.createElement("span");
+        text.textContent = option.text;
+        if (result && option.id === result.correct_option) label.classList.add("correct-option");
+        if (result && !result.correct && option.id === result.chosen_option) label.classList.add("wrong-choice");
+        label.append(input, text);
+        fieldset.append(label);
+      }
+      if (result) {
+        const note = document.createElement("p");
+        note.className = "knowledge-feedback";
+        const verdict = result.correct ? "Richtig." : result.answered ? "Leider falsch." : "Nicht beantwortet.";
+        note.textContent = `${verdict} ${result.feedback}`.trim();
+        fieldset.append(note);
+      }
+      container.append(fieldset);
+    });
+    if (saved) {
+      $("#knowledge-test-status").textContent = `Ergebnis: ${saved.score} von ${saved.max_score} Punkten`;
+      $("#knowledge-test-status").className = saved.score === saved.max_score ? "success-text" : "muted";
+    }
+  }
+
+  async function checkKnowledgeTest() {
+    const lesson = content.lessons[currentLesson];
+    const questions = lesson.knowledge_test || [];
+    const chosen = {};
+    for (const question of questions) {
+      const selected = document.querySelector(`input[name="knowledge-${currentLesson}-${CSS.escape(question.id)}"]:checked`);
+      if (selected) chosen[question.id] = selected.value;
+    }
+    const status = $("#knowledge-test-status");
+    if (Object.keys(chosen).length < questions.length) {
+      status.textContent = "Bitte beantworte zuerst alle Fragen.";
+      status.className = "error-text";
+      return;
+    }
+    const button = $("#check-knowledge-test");
+    const lessonIndex = currentLesson;
+    button.disabled = true;
+    status.textContent = "Wird ausgewertet …";
+    status.className = "muted";
+    try {
+      const result = await api("/api/learning/knowledge-test", {
+        method: "POST",
+        body: JSON.stringify({ topic: content.topic, lesson_index: lessonIndex, answers: chosen }),
+      });
+      knowledgeTests[String(lessonIndex)] = { answers: chosen, ...result };
+      if (lessonIndex === currentLesson) renderKnowledgeTest(lesson);
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = "error-text";
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function persistProgress() {
@@ -378,6 +470,7 @@
   $("#lesson-answer").addEventListener("input", queueProgressSave);
   $("#lesson-finish").addEventListener("click", toggleCompleted);
   $("#check-answer").addEventListener("click", checkAnswer);
+  $("#check-knowledge-test").addEventListener("click", checkKnowledgeTest);
   $("#previous-lesson").addEventListener("click", () => selectLesson(currentLesson - 1));
   $("#next-lesson").addEventListener("click", () => {
     if (currentLesson < content.lessons.length - 1) selectLesson(currentLesson + 1);

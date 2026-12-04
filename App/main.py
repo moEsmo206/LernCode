@@ -114,6 +114,12 @@ class LearningAnswerRequest(BaseModel):
     answer: str = Field(min_length=1, max_length=20_000)
 
 
+class KnowledgeTestRequest(BaseModel):
+    topic: str = Field(min_length=1, max_length=120)
+    lesson_index: int = Field(ge=0)
+    answers: dict[str, str] = Field(default_factory=dict, max_length=50)
+
+
 class CloseRequest(BaseModel):
     save_progress: bool = True
 
@@ -706,6 +712,106 @@ async def check_learning_answer(request: LearningAnswerRequest) -> dict[str, str
     progress_data["last_activity"] = datetime.now().astimezone().isoformat(timespec="seconds")
     write_json_atomic(learning_progress_path(request.topic), progress_data)
     return {"feedback": feedback}
+
+
+def load_assessment_specs(topic: str, content: dict[str, Any]) -> dict[str, Any]:
+    """Lädt die privaten Musterlösungen und prüft, dass sie zu genau diesem Kurs gehören."""
+    path = assessment_specs_path(topic)
+    if not path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Für diesen Kurs sind keine Musterlösungen gespeichert. Bitte den Kurs neu generieren.",
+        )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=500, detail=f"Musterlösungen können nicht gelesen werden: {path}") from exc
+    course_hash = content.get("task_inventory_hash")
+    if not isinstance(data, dict) or not course_hash or data.get("task_inventory_hash") != course_hash:
+        raise HTTPException(
+            status_code=409,
+            detail="Die gespeicherten Musterlösungen passen nicht zu diesem Kurs. Bitte den Kurs neu generieren.",
+        )
+    specs = data.get("specs")
+    if not isinstance(specs, dict):
+        raise HTTPException(status_code=500, detail=f"Ungültiges Format der Musterlösungen in {path}.")
+    return specs
+
+
+def grade_knowledge_test(
+    questions: list[dict[str, Any]],
+    solutions: dict[str, Any],
+    answers: dict[str, str],
+) -> dict[str, Any]:
+    question_ids = {question.get("id") for question in questions}
+    unknown = sorted(set(answers) - question_ids)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"Unbekannte Frage: {', '.join(unknown)}")
+    results = []
+    for question in questions:
+        question_id = question.get("id")
+        solution = solutions.get(question_id)
+        if not isinstance(solution, dict):
+            raise HTTPException(
+                status_code=409,
+                detail="Die gespeicherten Musterlösungen passen nicht zu diesem Kurs. Bitte den Kurs neu generieren.",
+            )
+        option_ids = {option.get("id") for option in question.get("options", [])}
+        chosen = answers.get(question_id)
+        if chosen is not None and chosen not in option_ids:
+            raise HTTPException(status_code=400, detail=f"Ungültige Antwort für Frage {question_id}.")
+        points = solution.get("points", 1)
+        max_points = points if isinstance(points, (int, float)) and not isinstance(points, bool) else 1
+        correct = chosen is not None and chosen == solution.get("correct_option")
+        results.append({
+            "question_id": question_id,
+            "chosen_option": chosen,
+            "answered": chosen is not None,
+            "correct": correct,
+            "correct_option": solution.get("correct_option"),
+            "points": max_points if correct else 0,
+            "max_points": max_points,
+            "feedback": str(solution.get("feedback", "")),
+        })
+    return {
+        "score": sum(item["points"] for item in results),
+        "max_score": sum(item["max_points"] for item in results),
+        "results": results,
+    }
+
+
+@app.post("/api/learning/knowledge-test")
+def check_knowledge_test(request: KnowledgeTestRequest) -> dict[str, Any]:
+    path = archived_learning_content_path(request.topic) or learning_content_path(request.topic)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Lerninhalt für dieses Thema nicht gefunden.")
+    content = json.loads(path.read_text(encoding="utf-8"))
+    lessons = content.get("lessons", [])
+    if request.lesson_index >= len(lessons):
+        raise HTTPException(status_code=400, detail="Ungültige Lektion.")
+    lesson = lessons[request.lesson_index]
+    questions = lesson.get("knowledge_test")
+    if not isinstance(questions, list) or not questions or not lesson.get("task_id"):
+        raise HTTPException(status_code=400, detail="Diese Lektion hat keinen Wissenstest.")
+    specs = load_assessment_specs(request.topic, content)
+    lesson_specs = specs.get(lesson["task_id"])
+    solutions = lesson_specs.get("knowledge_test") if isinstance(lesson_specs, dict) else None
+    if not isinstance(solutions, dict):
+        raise HTTPException(
+            status_code=409,
+            detail="Die gespeicherten Musterlösungen passen nicht zu diesem Kurs. Bitte den Kurs neu generieren.",
+        )
+    evaluation = grade_knowledge_test(questions, solutions, request.answers)
+    checked_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    progress_data = read_learning_progress(request.topic)
+    progress_data.setdefault("knowledge_tests", {})[str(request.lesson_index)] = {
+        "answers": request.answers,
+        **evaluation,
+        "checked_at": checked_at,
+    }
+    progress_data["last_activity"] = checked_at
+    write_json_atomic(learning_progress_path(request.topic), progress_data)
+    return {**evaluation, "checked_at": checked_at}
 
 
 @app.post("/api/session/close")
