@@ -81,12 +81,40 @@ class CourseGenerationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(response["created"])
                 content = response["content"]
                 self.assertEqual(len(content["lessons"]), 1)
-                self.assertEqual(content["lessons"][0]["title"], "Processing: draw()")
-                self.assertEqual(content["lessons"][0]["example"], "void draw() {}")
+                self.assertEqual(content["lessons"][0]["title"], "creative-coding-master")
+                self.assertIn("void draw() {}", content["lessons"][0]["example"])
+                saved_lesson = content["lessons"][0]
                 self.assertEqual(
-                    set(content["lessons"][0]),
-                    {"title", "summary", "content", "example", "exercise", "quiz", "animation_steps"},
+                    set(saved_lesson),
+                    {
+                        "title", "summary", "content", "example", "exercise", "quiz", "animation_steps",
+                        "task_id", "order", "statement", "code_context", "knowledge_test", "programming_tasks",
+                        "assessment",
+                    },
                 )
+                self.assertEqual(saved_lesson["order"], 1)
+                self.assertEqual(saved_lesson["code_context"][0]["content"], "void draw() {}")
+                self.assertTrue(saved_lesson["knowledge_test"])
+                self.assertTrue(saved_lesson["programming_tasks"])
+                saved_text = (result_dir / "Creative" / "learning_content.json").read_text(encoding="utf-8")
+                self.assertNotIn("_assessment_specs", saved_text)
+                self.assertNotIn("correct_option", saved_text)
+
+                specs_path = root / "Musterloesungen" / "Creative" / "assessment_specs.json"
+                self.assertTrue(specs_path.is_file())
+                stored_specs = json.loads(specs_path.read_text(encoding="utf-8"))
+                self.assertEqual(stored_specs["task_inventory_hash"], content["task_inventory_hash"])
+                self.assertRegex(content["task_inventory_hash"], r"^[0-9a-f]{64}$")
+                lesson_specs = stored_specs["specs"][saved_lesson["task_id"]]
+                self.assertEqual(
+                    set(lesson_specs["knowledge_test"]),
+                    {question["id"] for question in saved_lesson["knowledge_test"]},
+                )
+                for question in saved_lesson["knowledge_test"]:
+                    self.assertIn(
+                        lesson_specs["knowledge_test"][question["id"]]["correct_option"],
+                        {option["id"] for option in question["options"]},
+                    )
                 self.assertEqual(content["lessons"][0]["animation_steps"], [])
                 self.assertEqual(content["model"], "Regelbasiert · offline")
                 self.assertEqual(content["progress"], previous_progress)
@@ -244,9 +272,91 @@ class CourseGenerationPerformanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("invalid test source", raised.exception.detail)
             self.assertFalse((result_dir / "Creative" / "learning_content.json").exists())
             self.assertFalse((root / "lerninhaltGen").exists())
+            self.assertFalse((root / "Musterloesungen").exists())
             builder_call.assert_called_once()
             model_call.assert_not_awaited()
 
+    async def test_all_thirty_builder_lessons_are_saved_and_none_is_dropped_silently(self):
+        def lesson(title):
+            return {
+                "title": title, "summary": "s", "content": "c", "example": "e",
+                "exercise": "x", "quiz": "q", "animation_steps": [],
+            }
+
+        complete = {"lessons": [lesson(f"Aufgabe{index:02d}") for index in range(1, 31)]}
+        broken = {"lessons": complete["lessons"][:29] + [lesson("   ")]}
+
+        for built, should_fail in ((complete, False), (broken, True)):
+            with self.subTest(should_fail=should_fail), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                project_root = root / "Code" / "creative-coding-master"
+                project_root.mkdir(parents=True)
+                result_dir = root / "Result"
+                with (
+                    patch.object(main, "ROOT_DIR", root),
+                    patch.object(main, "RESULT_DIR", result_dir),
+                    patch.object(main, "code_root", return_value=project_root),
+                    patch.object(
+                        main,
+                        "load_start_settings",
+                        return_value={"topic": "Creative", "learning_mode": "code"},
+                    ),
+                    patch.object(main, "build_course", Mock(return_value=built)),
+                ):
+                    if should_fail:
+                        with self.assertRaises(main.HTTPException) as raised:
+                            await main.generate_learning(main.GenerateRequest(topic="Creative"))
+                        self.assertIn("30 Lektionen", raised.exception.detail)
+                        self.assertFalse((result_dir / "Creative" / "learning_content.json").exists())
+                    else:
+                        response = await main.generate_learning(main.GenerateRequest(topic="Creative"))
+                        titles = [item["title"] for item in response["content"]["lessons"]]
+                        self.assertEqual(titles, [f"Aufgabe{index:02d}" for index in range(1, 31)])
+
+
+    async def test_thirty_real_tasks_end_up_as_thirty_saved_lessons(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            project_root = root / "Code" / "kurs"
+            for index in range(1, 31):
+                task = project_root / "Aufgaben" / f"Aufgabe{index:02d}"
+                task.mkdir(parents=True)
+                (task / "README.md").write_text(f"Aufgabe {index}", encoding="utf-8")
+                (task / "main.py").write_text(f"value = {index}\n", encoding="utf-8")
+            result_dir = root / "Result"
+            with (
+                patch.object(main, "ROOT_DIR", root),
+                patch.object(main, "RESULT_DIR", result_dir),
+                patch.object(main, "code_root", return_value=project_root),
+                patch.object(
+                    main,
+                    "load_start_settings",
+                    return_value={"topic": "Dreissig", "learning_mode": "code"},
+                ),
+            ):
+                response = await main.generate_learning(main.GenerateRequest(topic="Dreissig"))
+                reloaded = main.get_learning("Dreissig")
+
+            expected_titles = [f"Aufgabe{index:02d}" for index in range(1, 31)]
+            for content in (response["content"], reloaded):
+                lessons = content["lessons"]
+                self.assertEqual([lesson["title"] for lesson in lessons], expected_titles)
+                self.assertEqual([lesson["order"] for lesson in lessons], list(range(1, 31)))
+                self.assertEqual(len({lesson["task_id"] for lesson in lessons}), 30)
+
+            saved = json.loads((result_dir / "Dreissig" / "learning_content.json").read_text(encoding="utf-8"))
+            archives = list((root / "lerninhaltGen").glob("*/learning_content.json"))
+            self.assertEqual(len(archives), 1)
+            self.assertEqual(json.loads(archives[0].read_text(encoding="utf-8")), saved)
+            self.assertEqual(len(saved["lessons"]), 30)
+            for index, lesson in enumerate(saved["lessons"], start=1):
+                self.assertEqual(lesson["statement"]["text"], f"Aufgabe {index}")
+                self.assertEqual(lesson["code_context"][0]["content"], f"value = {index}\n")
+
+            specs = json.loads(
+                (root / "Musterloesungen" / "Dreissig" / "assessment_specs.json").read_text(encoding="utf-8")
+            )["specs"]
+            self.assertEqual(list(specs), [lesson["task_id"] for lesson in saved["lessons"]])
 
 if __name__ == "__main__":
     unittest.main()

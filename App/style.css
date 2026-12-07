@@ -234,3 +234,29 @@ kbd { border: 1px solid #666; border-radius: 3px; padding: 0 3px; font: 9px Cons
   .animation-step { min-width: 30px; padding: 4px; font-size: 8px; }
   .animation-arrow { font-size: 9px; }
 }
+
+.knowledge-test { margin-top: 18px; }
+.knowledge-question { margin: 0 0 12px; padding: 10px 12px; border: 1px solid #2d3b45; border-radius: 4px; }
+.knowledge-question legend { padding: 0 4px; font-weight: 600; }
+.knowledge-question pre { margin: 6px 0; }
+.knowledge-option { display: flex; align-items: flex-start; gap: 8px; margin: 5px 0; cursor: pointer; }
+.knowledge-option.correct-option { color: var(--green); }
+.knowledge-option.wrong-choice { color: var(--red); }
+.knowledge-question.is-correct { border-color: var(--green); }
+.knowledge-question.is-wrong { border-color: var(--red); }
+.knowledge-feedback { margin-top: 6px; font-size: 12px; color: #cdd9e2; }
+.programming-tasks, .lesson-assessment { margin-top: 18px; }
+.programming-task { margin: 0 0 14px; padding: 10px 12px; border: 1px solid #2d3b45; border-radius: 4px; }
+.programming-task.is-correct { border-color: var(--green); }
+.programming-task.is-wrong { border-color: var(--red); }
+.programming-task h3 { margin: 0 0 6px; font-size: 14px; }
+.programming-task textarea { width: 100%; min-height: 140px; font-family: monospace; }
+.programming-criteria { margin: 6px 0 10px; padding-left: 18px; }
+.programming-criteria li.passed { color: var(--green); }
+.programming-criteria li.failed { color: var(--red); }
+.lesson-assessment p { margin: 0; }
+.lesson-assessment h3 { margin: 14px 0 6px; font-size: 14px; }
+.attempt-history { margin: 0; padding-left: 20px; font-size: 13px; }
+.attempt-history li { margin: 3px 0; }
+.attempt-history .passed { color: var(--green); }
+.attempt-history .failed { color: var(--red); }

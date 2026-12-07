@@ -13,12 +13,18 @@ import time
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from App.course_builder import build_course
+from App.course_builder import MAX_SUBMISSION_CHARS, build_course, grade_programming_submission
+
+# Felder, die jede gespeicherte Lektion zusätzlich enthält. Musterlösungen
+# (_assessment_specs) gehören bewusst nicht dazu.
+LESSON_STRUCTURE_FIELDS = (
+    "task_id", "order", "statement", "code_context", "knowledge_test", "programming_tasks", "assessment",
+)
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -26,6 +32,7 @@ ROOT_DIR = APP_DIR.parent
 CONFIG_PATH = APP_DIR / "config.json"
 START_CONFIG_PATH = ROOT_DIR / "start.json"
 RESULT_DIR = ROOT_DIR / "Result"
+ASSESSMENT_DIR_NAME = "Musterloesungen"
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
 GEMINI_DAILY_REQUEST_LIMIT = 5
 GEMINI_USAGE_PATH = RESULT_DIR / "gemini_usage.json"
@@ -105,6 +112,29 @@ class LearningAnswerRequest(BaseModel):
     topic: str = Field(min_length=1, max_length=120)
     lesson_index: int = Field(ge=0)
     answer: str = Field(min_length=1, max_length=20_000)
+
+
+class KnowledgeTestRequest(BaseModel):
+    topic: str = Field(min_length=1, max_length=120)
+    lesson_index: int = Field(ge=0)
+    answers: dict[str, str] = Field(default_factory=dict, max_length=50)
+
+
+class LessonSubmissionRequest(BaseModel):
+    """Gemeinsame Abgabe: alle Wissenstest-Antworten und der Code aller Programmieraufgaben."""
+    topic: str = Field(min_length=1, max_length=120)
+    lesson_index: int = Field(ge=0)
+    answers: dict[str, str] = Field(default_factory=dict, max_length=50)
+    programs: dict[str, Annotated[str, Field(max_length=MAX_SUBMISSION_CHARS)]] = Field(
+        default_factory=dict, max_length=10
+    )
+
+
+class ProgrammingTaskRequest(BaseModel):
+    topic: str = Field(min_length=1, max_length=120)
+    lesson_index: int = Field(ge=0)
+    task_id: str = Field(min_length=1, max_length=120)
+    code: str = Field(default="", max_length=MAX_SUBMISSION_CHARS)
 
 
 class CloseRequest(BaseModel):
@@ -254,6 +284,22 @@ def topic_directory(topic: str) -> Path:
     if not directory.is_relative_to(RESULT_DIR.resolve()):
         raise HTTPException(status_code=400, detail="Ungültiger Themenpfad.")
     return directory
+
+
+def assessment_specs_path(topic: str) -> Path:
+    """Private Musterlösungen eines Themas. Liegt bewusst außerhalb von Result/ und Code/,
+    damit die Lösungen weder an die Oberfläche noch über /api/file ausgeliefert werden."""
+    if not topic.strip() or topic.strip() in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Ungültiges Thema.")
+    base = ROOT_DIR / ASSESSMENT_DIR_NAME
+    if base.is_symlink():
+        raise HTTPException(status_code=400, detail="Der Ordner Musterloesungen darf kein symbolischer Link sein.")
+    candidate = base / safe_filename(topic.strip())
+    if candidate.is_symlink():
+        raise HTTPException(status_code=400, detail="Themenordner darf kein symbolischer Link sein.")
+    if not candidate.resolve().is_relative_to(base.resolve()):
+        raise HTTPException(status_code=400, detail="Ungültiger Themenpfad.")
+    return candidate.resolve() / "assessment_specs.json"
 
 
 def progress_path(project: str, topic: str | None = None) -> Path:
@@ -475,6 +521,7 @@ def parse_learning_response(
     *,
     expected_lesson_count: int | None = 2,
     source_label: str = "Das lokale Modell",
+    structure_fields: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     candidate = response.strip()
     if candidate.startswith("```"):
@@ -511,6 +558,8 @@ def parse_learning_response(
             "exercise": str(lesson.get("exercise", ""))[:4_000],
             "quiz": str(lesson.get("quiz", ""))[:2_000],
             "animation_steps": [str(step)[:300] for step in steps[:3]] if mode == "theory" else [],
+            # Strukturfelder werden unverändert übernommen (nicht gekürzt), damit nichts verloren geht.
+            **{field: lesson[field] for field in structure_fields if field in lesson},
         })
     if expected_lesson_count is not None and len(normalized) != expected_lesson_count:
         raise HTTPException(
@@ -611,10 +660,22 @@ async def generate_learning(request: GenerateRequest) -> dict[str, Any]:
         topic,
         mode,
         source_path,
-        expected_lesson_count=None,
+        # Jede Aufgabe ist genau eine Lektion: nichts darf beim Speichern wegfallen.
+        expected_lesson_count=len(built_course.get("lessons", [])),
         source_label="Der regelbasierte Builder",
+        structure_fields=LESSON_STRUCTURE_FIELDS,
     )
     content["model"] = "Regelbasiert · offline"
+    inventory_hash = built_course.get("task_inventory_hash", "")
+    content["task_inventory_hash"] = inventory_hash
+    # Musterlösungen zuerst und getrennt vom Kurs speichern: Sie dürfen nie in
+    # learning_content.json oder an der Oberfläche landen.
+    write_json_atomic(assessment_specs_path(topic), {
+        "topic": topic,
+        "generated_at": content["generated_at"],
+        "task_inventory_hash": inventory_hash,
+        "specs": built_course.get("_assessment_specs", {}),
+    })
     write_json_atomic(new_learning_archive_path(topic), content)
     write_json_atomic(destination, content)
     return {"created": True, "content": {**content, "progress": read_learning_progress(topic)}}
@@ -668,6 +729,350 @@ async def check_learning_answer(request: LearningAnswerRequest) -> dict[str, str
     progress_data["last_activity"] = datetime.now().astimezone().isoformat(timespec="seconds")
     write_json_atomic(learning_progress_path(request.topic), progress_data)
     return {"feedback": feedback}
+
+
+def load_assessment_specs(topic: str, content: dict[str, Any]) -> dict[str, Any]:
+    """Lädt die privaten Musterlösungen und prüft, dass sie zu genau diesem Kurs gehören."""
+    path = assessment_specs_path(topic)
+    if not path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Für diesen Kurs sind keine Musterlösungen gespeichert. Bitte den Kurs neu generieren.",
+        )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=500, detail=f"Musterlösungen können nicht gelesen werden: {path}") from exc
+    course_hash = content.get("task_inventory_hash")
+    if not isinstance(data, dict) or not course_hash or data.get("task_inventory_hash") != course_hash:
+        raise HTTPException(
+            status_code=409,
+            detail="Die gespeicherten Musterlösungen passen nicht zu diesem Kurs. Bitte den Kurs neu generieren.",
+        )
+    specs = data.get("specs")
+    if not isinstance(specs, dict):
+        raise HTTPException(status_code=500, detail=f"Ungültiges Format der Musterlösungen in {path}.")
+    return specs
+
+
+def grade_knowledge_test(
+    questions: list[dict[str, Any]],
+    solutions: dict[str, Any],
+    answers: dict[str, str],
+) -> dict[str, Any]:
+    question_ids = {question.get("id") for question in questions}
+    unknown = sorted(set(answers) - question_ids)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"Unbekannte Frage: {', '.join(unknown)}")
+    results = []
+    for question in questions:
+        question_id = question.get("id")
+        solution = solutions.get(question_id)
+        if not isinstance(solution, dict):
+            raise HTTPException(
+                status_code=409,
+                detail="Die gespeicherten Musterlösungen passen nicht zu diesem Kurs. Bitte den Kurs neu generieren.",
+            )
+        option_ids = {option.get("id") for option in question.get("options", [])}
+        chosen = answers.get(question_id)
+        if chosen is not None and chosen not in option_ids:
+            raise HTTPException(status_code=400, detail=f"Ungültige Antwort für Frage {question_id}.")
+        points = solution.get("points", 1)
+        max_points = points if isinstance(points, (int, float)) and not isinstance(points, bool) else 1
+        correct = chosen is not None and chosen == solution.get("correct_option")
+        results.append({
+            "question_id": question_id,
+            "chosen_option": chosen,
+            "answered": chosen is not None,
+            "correct": correct,
+            "correct_option": solution.get("correct_option"),
+            "points": max_points if correct else 0,
+            "max_points": max_points,
+            "feedback": str(solution.get("feedback", "")),
+        })
+    return {
+        "score": sum(item["points"] for item in results),
+        "max_score": sum(item["max_points"] for item in results),
+        "results": results,
+    }
+
+
+SPECS_MISMATCH = "Die gespeicherten Musterlösungen passen nicht zu diesem Kurs. Bitte den Kurs neu generieren."
+
+
+def load_lesson(topic: str, lesson_index: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    path = archived_learning_content_path(topic) or learning_content_path(topic)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Lerninhalt für dieses Thema nicht gefunden.")
+    content = json.loads(path.read_text(encoding="utf-8"))
+    lessons = content.get("lessons", [])
+    if lesson_index >= len(lessons):
+        raise HTTPException(status_code=400, detail="Ungültige Lektion.")
+    return content, lessons[lesson_index]
+
+
+# Ab diesem Anteil der Höchstpunktzahl gilt eine Lektion als bestanden.
+PASS_RATIO = 0.6
+
+
+def assessment_status(score: float, max_score: float, complete: bool) -> str:
+    if not complete:
+        return "incomplete"
+    return "passed" if max_score and score >= PASS_RATIO * max_score else "failed"
+
+
+def lesson_assessment_result(lesson: dict[str, Any], lesson_index: int, progress_data: dict[str, Any]) -> dict[str, Any]:
+    """Fasst die jeweils letzten Ergebnisse von Wissenstest und Programmieraufgaben zusammen."""
+    key = str(lesson_index)
+    overview = lesson.get("assessment") or {}
+    knowledge = progress_data.get("knowledge_tests", {}).get(key)
+    knowledge_max = overview.get("knowledge_test", {}).get("max_points", 0)
+    tasks = [item for item in lesson.get("programming_tasks", []) if isinstance(item, dict)]
+    submissions = progress_data.get("programming_tasks", {}).get(key, {})
+    done = [item["id"] for item in tasks if item.get("id") in submissions]
+    knowledge_score = knowledge.get("score", 0) if isinstance(knowledge, dict) else 0
+    programming_score = sum(submissions[task_id].get("score", 0) for task_id in done)
+    programming_max = overview.get("programming_tasks", {}).get(
+        "max_points", sum(item.get("max_points", 0) for item in tasks)
+    )
+    complete = isinstance(knowledge, dict) and len(done) == len(tasks)
+    score = knowledge_score + programming_score
+    max_score = knowledge_max + programming_max
+    return {
+        "knowledge_test": {
+            "score": knowledge_score,
+            "max_score": knowledge_max,
+            "done": isinstance(knowledge, dict),
+        },
+        "programming_tasks": {
+            "score": programming_score,
+            "max_score": programming_max,
+            "done": len(done),
+            "total": len(tasks),
+        },
+        "score": score,
+        "max_score": max_score,
+        "complete": complete,
+        "status": assessment_status(score, max_score, complete),
+    }
+
+
+def lesson_specs(topic: str, content: dict[str, Any], lesson: dict[str, Any]) -> dict[str, Any]:
+    specs = load_assessment_specs(topic, content)
+    result = specs.get(lesson["task_id"])
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=409, detail=SPECS_MISMATCH)
+    return result
+
+
+def knowledge_questions(lesson: dict[str, Any]) -> list[dict[str, Any]]:
+    questions = lesson.get("knowledge_test")
+    if not isinstance(questions, list) or not questions or not lesson.get("task_id"):
+        raise HTTPException(status_code=400, detail="Diese Lektion hat keinen Wissenstest.")
+    return questions
+
+
+def gradable_programming_tasks(lesson: dict[str, Any]) -> list[dict[str, Any]]:
+    tasks = lesson.get("programming_tasks")
+    if not isinstance(tasks, list) or not lesson.get("task_id") or not tasks or not all(
+        isinstance(item, dict) and item.get("criteria") for item in tasks
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Diese Lektion hat keine automatisch auswertbaren Programmieraufgaben. Bitte den Kurs neu generieren.",
+        )
+    return tasks
+
+
+def evaluate_knowledge_part(
+    specs: dict[str, Any], questions: list[dict[str, Any]], answers: dict[str, str]
+) -> dict[str, Any]:
+    solutions = specs.get("knowledge_test")
+    if not isinstance(solutions, dict):
+        raise HTTPException(status_code=409, detail=SPECS_MISMATCH)
+    return grade_knowledge_test(questions, solutions, answers)
+
+
+def evaluate_programming_part(specs: dict[str, Any], task_id: str, code: str) -> dict[str, Any]:
+    spec = next(
+        (
+            item for item in specs.get("programming_tasks") or []
+            if isinstance(item, dict) and item.get("id") == task_id
+        ),
+        None,
+    )
+    if not isinstance(spec, dict) or not isinstance(spec.get("checks"), list):
+        raise HTTPException(status_code=409, detail=SPECS_MISMATCH)
+    try:
+        return grade_programming_submission(str(spec.get("language", "")), spec["checks"], code)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=SPECS_MISMATCH) from exc
+
+
+def attempts_path(topic: str) -> Path:
+    return topic_directory(topic) / "attempts.json"
+
+
+def read_attempts(topic: str) -> list[dict[str, Any]]:
+    path = attempts_path(topic)
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=500, detail=f"Versuchshistorie kann nicht gelesen werden: {path}") from exc
+    attempts = data.get("attempts") if isinstance(data, dict) else None
+    if not isinstance(attempts, list):
+        raise HTTPException(status_code=500, detail=f"Ungültiges Format der Versuchshistorie in {path}.")
+    return attempts
+
+
+def save_attempt(
+    topic: str,
+    content: dict[str, Any],
+    lesson_index: int,
+    lesson: dict[str, Any],
+    *,
+    kind: str,
+    submitted_at: str,
+    knowledge: dict[str, Any] | None,
+    programs: dict[str, dict[str, Any]],
+    lesson_result: dict[str, Any],
+) -> dict[str, Any]:
+    """Hängt einen Versuch an die Historie an. Frühere Versuche werden nie verändert."""
+    attempts = read_attempts(topic)
+    score = (knowledge["score"] if knowledge else 0) + sum(item["score"] for item in programs.values())
+    max_score = (knowledge["max_score"] if knowledge else 0) + sum(item["max_score"] for item in programs.values())
+    attempt = {
+        "attempt": 1 + sum(
+            1 for item in attempts
+            if item.get("lesson_index") == lesson_index and item.get("task_id") == lesson.get("task_id")
+        ),
+        "kind": kind,
+        "submitted_at": submitted_at,
+        "lesson_index": lesson_index,
+        "task_id": lesson.get("task_id"),
+        "lesson_title": lesson.get("title", ""),
+        "task_inventory_hash": content.get("task_inventory_hash", ""),
+        "knowledge_test": knowledge,
+        "programming_tasks": programs,
+        "score": score,
+        "max_score": max_score,
+        # Eine gemeinsame Abgabe wird für sich bewertet; Einzelabgaben sind Teilabgaben.
+        "status": assessment_status(score, max_score, True) if kind == "lesson" else "partial",
+        "lesson_status": lesson_result["status"],
+    }
+    attempts.append(attempt)
+    write_json_atomic(attempts_path(topic), {"topic": topic, "attempts": attempts})
+    return attempt
+
+
+def store_latest_results(
+    progress_data: dict[str, Any],
+    lesson_index: int,
+    knowledge: dict[str, Any] | None,
+    programs: dict[str, dict[str, Any]],
+    checked_at: str,
+) -> None:
+    key = str(lesson_index)
+    if knowledge is not None:
+        progress_data.setdefault("knowledge_tests", {})[key] = {**knowledge, "checked_at": checked_at}
+    for task_id, result in programs.items():
+        progress_data.setdefault("programming_tasks", {}).setdefault(key, {})[task_id] = {
+            **result, "checked_at": checked_at,
+        }
+    progress_data["last_activity"] = checked_at
+
+
+def finish_submission(
+    request_topic: str,
+    content: dict[str, Any],
+    lesson_index: int,
+    lesson: dict[str, Any],
+    *,
+    kind: str,
+    knowledge: dict[str, Any] | None,
+    programs: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    checked_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    progress_data = read_learning_progress(request_topic)
+    store_latest_results(progress_data, lesson_index, knowledge, programs, checked_at)
+    lesson_result = lesson_assessment_result(lesson, lesson_index, progress_data)
+    attempt = save_attempt(
+        request_topic, content, lesson_index, lesson,
+        kind=kind, submitted_at=checked_at, knowledge=knowledge, programs=programs,
+        lesson_result=lesson_result,
+    )
+    write_json_atomic(learning_progress_path(request_topic), progress_data)
+    return {"checked_at": checked_at, "attempt": attempt, "lesson_result": lesson_result}
+
+
+@app.post("/api/learning/knowledge-test")
+def check_knowledge_test(request: KnowledgeTestRequest) -> dict[str, Any]:
+    content, lesson = load_lesson(request.topic, request.lesson_index)
+    questions = knowledge_questions(lesson)
+    specs = lesson_specs(request.topic, content, lesson)
+    evaluation = evaluate_knowledge_part(specs, questions, request.answers)
+    knowledge = {"answers": request.answers, **evaluation}
+    finished = finish_submission(
+        request.topic, content, request.lesson_index, lesson,
+        kind="knowledge_test", knowledge=knowledge, programs={},
+    )
+    return {**evaluation, **finished}
+
+
+@app.post("/api/learning/programming-task")
+def check_programming_task(request: ProgrammingTaskRequest) -> dict[str, Any]:
+    """Wertet eine Programmieraufgabe automatisch aus. Der Code wird dabei nicht ausgeführt."""
+    content, lesson = load_lesson(request.topic, request.lesson_index)
+    tasks = gradable_programming_tasks(lesson)
+    if not any(item.get("id") == request.task_id for item in tasks):
+        raise HTTPException(status_code=400, detail=f"Unbekannte Programmieraufgabe: {request.task_id}")
+    specs = lesson_specs(request.topic, content, lesson)
+    evaluation = evaluate_programming_part(specs, request.task_id, request.code)
+    finished = finish_submission(
+        request.topic, content, request.lesson_index, lesson,
+        kind="programming_task", knowledge=None,
+        programs={request.task_id: {"code": request.code, **evaluation}},
+    )
+    return {**evaluation, **finished}
+
+
+@app.post("/api/learning/submission")
+def submit_lesson(request: LessonSubmissionRequest) -> dict[str, Any]:
+    """Gemeinsame Lektionsabgabe: Wissenstest und alle Programmieraufgaben in einem Versuch."""
+    content, lesson = load_lesson(request.topic, request.lesson_index)
+    questions = knowledge_questions(lesson)
+    tasks = gradable_programming_tasks(lesson)
+    task_ids = [item["id"] for item in tasks]
+    unknown = sorted(set(request.programs) - set(task_ids))
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"Unbekannte Programmieraufgabe: {', '.join(unknown)}")
+    missing_answers = [question["id"] for question in questions if question.get("id") not in request.answers]
+    if missing_answers:
+        raise HTTPException(status_code=400, detail="Bitte beantworte für die Abgabe alle Fragen des Wissenstests.")
+    missing_code = [task_id for task_id in task_ids if not request.programs.get(task_id, "").strip()]
+    if missing_code:
+        raise HTTPException(status_code=400, detail="Bitte gib für die Abgabe zu jeder Programmieraufgabe Code ab.")
+    specs = lesson_specs(request.topic, content, lesson)
+    knowledge = {"answers": request.answers, **evaluate_knowledge_part(specs, questions, request.answers)}
+    programs = {
+        task_id: {"code": request.programs[task_id], **evaluate_programming_part(specs, task_id, request.programs[task_id])}
+        for task_id in task_ids
+    }
+    finished = finish_submission(
+        request.topic, content, request.lesson_index, lesson,
+        kind="lesson", knowledge=knowledge, programs=programs,
+    )
+    return {"knowledge_test": knowledge, "programming_tasks": programs, **finished}
+
+
+@app.get("/api/learning/attempts")
+def lesson_attempts(topic: str, lesson_index: int | None = None) -> dict[str, Any]:
+    attempts = read_attempts(topic)
+    if lesson_index is not None:
+        attempts = [item for item in attempts if item.get("lesson_index") == lesson_index]
+    return {"topic": topic, "pass_ratio": PASS_RATIO, "attempts": attempts}
 
 
 @app.post("/api/session/close")

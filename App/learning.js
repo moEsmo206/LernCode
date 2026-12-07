@@ -14,6 +14,9 @@
   let completedLessons = [];
   let answers = {};
   let feedback = {};
+  let knowledgeTests = {};
+  let programmingResults = {};
+  let passRatio = 0.6;
   let animationTimer = null;
   let animationIndex = 0;
   let animationPlaying = true;
@@ -158,6 +161,8 @@
     completedLessons = saved.completed_lessons || [];
     answers = saved.answers || {};
     feedback = saved.feedback || {};
+    knowledgeTests = saved.knowledge_tests || {};
+    programmingResults = saved.programming_tasks || {};
     topicInput.value = learning.topic;
     window.dispatchEvent(new CustomEvent("learning-topic-selected", { detail: learning.topic }));
     setupView.classList.add("hidden");
@@ -236,12 +241,300 @@
     $("#answer-feedback").textContent = feedback[String(currentLesson)] || "";
     $("#answer-feedback").classList.toggle("hidden", !feedback[String(currentLesson)]);
     $("#answer-status").textContent = "";
+    $("#submit-lesson-status").textContent = "";
     $("#previous-lesson").disabled = currentLesson === 0;
     $("#next-lesson").textContent = currentLesson === content.lessons.length - 1 ? "Fertig" : "Weiter →";
     $("#lesson-finish").textContent = completedLessons.includes(currentLesson) ? "Als offen markieren" : "Als verstanden markieren";
     $("#animation-panel").classList.toggle("hidden", content.mode !== "theory");
     renderAnimation(lesson.animation_steps || []);
+    renderKnowledgeTest(lesson);
+    renderProgrammingTasks(lesson);
+    renderLessonAssessment(lesson);
+    loadAttempts(currentLesson);
     renderLessonList();
+  }
+
+  function renderKnowledgeTest(lesson) {
+    const section = $("#knowledge-test");
+    const container = $("#knowledge-test-questions");
+    const questions = Array.isArray(lesson.knowledge_test) ? lesson.knowledge_test : [];
+    container.replaceChildren();
+    $("#knowledge-test-status").textContent = "";
+    section.classList.toggle("hidden", !questions.length);
+    if (!questions.length) return;
+
+    const saved = knowledgeTests[String(currentLesson)];
+    const results = new Map((saved?.results || []).map((item) => [item.question_id, item]));
+    questions.forEach((question, index) => {
+      const result = results.get(question.id);
+      const fieldset = document.createElement("fieldset");
+      fieldset.className = "knowledge-question";
+      fieldset.dataset.questionId = question.id;
+      if (result) fieldset.classList.add(result.correct ? "is-correct" : "is-wrong");
+      const legend = document.createElement("legend");
+      legend.textContent = `${index + 1}. ${question.question}`;
+      fieldset.append(legend);
+      if (question.source_example) {
+        const example = document.createElement("pre");
+        example.textContent = question.source_example;
+        fieldset.append(example);
+      }
+      for (const option of question.options || []) {
+        const label = document.createElement("label");
+        label.className = "knowledge-option";
+        const input = document.createElement("input");
+        input.type = "radio";
+        input.name = `knowledge-${currentLesson}-${question.id}`;
+        input.value = option.id;
+        input.checked = saved?.answers?.[question.id] === option.id;
+        const text = document.createElement("span");
+        text.textContent = option.text;
+        if (result && option.id === result.correct_option) label.classList.add("correct-option");
+        if (result && !result.correct && option.id === result.chosen_option) label.classList.add("wrong-choice");
+        label.append(input, text);
+        fieldset.append(label);
+      }
+      if (result) {
+        const note = document.createElement("p");
+        note.className = "knowledge-feedback";
+        const verdict = result.correct ? "Richtig." : result.answered ? "Leider falsch." : "Nicht beantwortet.";
+        note.textContent = `${verdict} ${result.feedback}`.trim();
+        fieldset.append(note);
+      }
+      container.append(fieldset);
+    });
+    if (saved) {
+      $("#knowledge-test-status").textContent = `Ergebnis: ${saved.score} von ${saved.max_score} Punkten`;
+      $("#knowledge-test-status").className = saved.score === saved.max_score ? "success-text" : "muted";
+    }
+  }
+
+  async function checkKnowledgeTest() {
+    const lesson = content.lessons[currentLesson];
+    const questions = lesson.knowledge_test || [];
+    const chosen = {};
+    for (const question of questions) {
+      const selected = document.querySelector(`input[name="knowledge-${currentLesson}-${CSS.escape(question.id)}"]:checked`);
+      if (selected) chosen[question.id] = selected.value;
+    }
+    const status = $("#knowledge-test-status");
+    if (Object.keys(chosen).length < questions.length) {
+      status.textContent = "Bitte beantworte zuerst alle Fragen.";
+      status.className = "error-text";
+      return;
+    }
+    const button = $("#check-knowledge-test");
+    const lessonIndex = currentLesson;
+    button.disabled = true;
+    status.textContent = "Wird ausgewertet …";
+    status.className = "muted";
+    try {
+      const result = await api("/api/learning/knowledge-test", {
+        method: "POST",
+        body: JSON.stringify({ topic: content.topic, lesson_index: lessonIndex, answers: chosen }),
+      });
+      knowledgeTests[String(lessonIndex)] = { answers: chosen, ...result };
+      if (lessonIndex === currentLesson) {
+        renderKnowledgeTest(lesson);
+        renderLessonAssessment(lesson);
+      }
+      loadAttempts(lessonIndex);
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = "error-text";
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function renderProgrammingTasks(lesson) {
+    const section = $("#programming-tasks");
+    const list = $("#programming-task-list");
+    const tasks = (lesson.programming_tasks || []).filter((task) => Array.isArray(task.criteria));
+    list.replaceChildren();
+    section.classList.toggle("hidden", !tasks.length);
+    const savedForLesson = programmingResults[String(currentLesson)] || {};
+    tasks.forEach((task, index) => {
+      const saved = savedForLesson[task.id];
+      const results = new Map((saved?.results || []).map((item) => [item.check_id, item]));
+      const box = document.createElement("div");
+      box.className = "programming-task";
+      if (saved) box.classList.add(saved.score === saved.max_score ? "is-correct" : "is-wrong");
+      const title = document.createElement("h3");
+      title.textContent = `Aufgabe ${index + 1} (${task.max_points} Punkte)`;
+      const prompt = document.createElement("p");
+      prompt.textContent = task.prompt;
+      const criteria = document.createElement("ul");
+      criteria.className = "programming-criteria";
+      for (const criterion of task.criteria) {
+        const item = document.createElement("li");
+        const result = results.get(criterion.id);
+        const mark = result ? (result.passed ? "✓ " : "✗ ") : "";
+        item.textContent = `${mark}${criterion.description} (${criterion.points} P.)`;
+        if (result) item.className = result.passed ? "passed" : "failed";
+        criteria.append(item);
+      }
+      const editor = document.createElement("textarea");
+      editor.spellcheck = false;
+      editor.dataset.taskId = task.id;
+      editor.placeholder = task.language ? `Dein ${task.language}-Code …` : "Dein Code …";
+      editor.value = saved ? saved.code : task.starter_code || "";
+      const actions = document.createElement("div");
+      actions.className = "practice-actions";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "primary-button";
+      button.textContent = "Code auswerten";
+      const status = document.createElement("span");
+      if (saved) {
+        status.textContent = `Ergebnis: ${saved.score} von ${saved.max_score} Punkten`;
+        status.className = saved.score === saved.max_score ? "success-text" : "muted";
+      } else {
+        status.className = "muted";
+      }
+      button.addEventListener("click", () => checkProgrammingTask(lesson, task, editor, button, status));
+      actions.append(button, status);
+      box.append(title, prompt, criteria, editor, actions);
+      list.append(box);
+    });
+  }
+
+  async function checkProgrammingTask(lesson, task, editor, button, status) {
+    const code = editor.value;
+    if (!code.trim()) {
+      status.textContent = "Schreibe zuerst Code.";
+      status.className = "error-text";
+      return;
+    }
+    const lessonIndex = currentLesson;
+    button.disabled = true;
+    status.textContent = "Wird ausgewertet …";
+    status.className = "muted";
+    try {
+      const result = await api("/api/learning/programming-task", {
+        method: "POST",
+        body: JSON.stringify({ topic: content.topic, lesson_index: lessonIndex, task_id: task.id, code }),
+      });
+      const key = String(lessonIndex);
+      programmingResults[key] = { ...(programmingResults[key] || {}), [task.id]: { code, ...result } };
+      if (lessonIndex === currentLesson) {
+        renderProgrammingTasks(lesson);
+        renderLessonAssessment(lesson);
+      }
+      loadAttempts(lessonIndex);
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = "error-text";
+      button.disabled = false;
+    }
+  }
+
+  function renderLessonAssessment(lesson) {
+    const section = $("#lesson-assessment");
+    const overview = lesson.assessment;
+    section.classList.toggle("hidden", !overview);
+    if (!overview) return;
+    const key = String(currentLesson);
+    const knowledge = knowledgeTests[key];
+    const submissions = programmingResults[key] || {};
+    const tasks = lesson.programming_tasks || [];
+    const done = tasks.filter((task) => submissions[task.id]);
+    const knowledgeScore = knowledge ? knowledge.score : 0;
+    const programmingScore = done.reduce((sum, task) => sum + submissions[task.id].score, 0);
+    const total = knowledgeScore + programmingScore;
+    const complete = Boolean(knowledge) && done.length === tasks.length;
+    const passed = complete && overview.max_points > 0 && total >= passRatio * overview.max_points;
+    $("#lesson-assessment-summary").textContent =
+      `Wissenstest: ${knowledge ? `${knowledgeScore} / ${overview.knowledge_test.max_points}` : "offen"} · ` +
+      `Programmieraufgaben: ${programmingScore} / ${overview.programming_tasks.max_points} ` +
+      `(${done.length} von ${tasks.length} ausgewertet) · ` +
+      `Gesamt: ${total} / ${overview.max_points} Punkte · ` +
+      (complete ? (passed ? "bestanden" : "nicht bestanden") : "noch nicht vollständig");
+    $("#lesson-assessment-summary").className = complete ? (passed ? "success-text" : "error-text") : "";
+  }
+
+  const STATUS_TEXT = { passed: "bestanden", failed: "nicht bestanden", incomplete: "unvollständig", partial: "Teilabgabe" };
+  const KIND_TEXT = { lesson: "Gesamtabgabe", knowledge_test: "Wissenstest", programming_task: "Programmieraufgabe" };
+
+  async function loadAttempts(lessonIndex) {
+    const list = $("#attempt-history");
+    try {
+      const data = await api(`/api/learning/attempts?topic=${encodeURIComponent(content.topic)}&lesson_index=${lessonIndex}`);
+      if (lessonIndex !== currentLesson) return;
+      if (passRatio !== data.pass_ratio) {
+        passRatio = data.pass_ratio;
+        renderLessonAssessment(content.lessons[lessonIndex]);
+      }
+      list.replaceChildren();
+      const attempts = data.attempts.slice().reverse();
+      if (!attempts.length) {
+        const empty = document.createElement("li");
+        empty.className = "muted";
+        empty.textContent = "Noch keine Versuche.";
+        list.append(empty);
+        return;
+      }
+      for (const attempt of attempts) {
+        const item = document.createElement("li");
+        const time = new Date(attempt.submitted_at).toLocaleString("de-DE");
+        const parts = [];
+        if (attempt.knowledge_test) parts.push(`Wissenstest ${attempt.knowledge_test.score}/${attempt.knowledge_test.max_score}`);
+        for (const [taskId, result] of Object.entries(attempt.programming_tasks || {})) {
+          parts.push(`${taskId} ${result.score}/${result.max_score}`);
+        }
+        item.textContent = `Versuch ${attempt.attempt} · ${time} · ${KIND_TEXT[attempt.kind] || attempt.kind} · ` +
+          `${parts.join(", ")} · ${attempt.score}/${attempt.max_score} Punkte · ${STATUS_TEXT[attempt.status] || attempt.status}`;
+        if (attempt.status === "passed" || attempt.status === "failed") item.className = attempt.status;
+        list.append(item);
+      }
+    } catch (error) {
+      list.replaceChildren();
+      const item = document.createElement("li");
+      item.className = "error-text";
+      item.textContent = error.message;
+      list.append(item);
+    }
+  }
+
+  async function submitLesson() {
+    const lesson = content.lessons[currentLesson];
+    const status = $("#submit-lesson-status");
+    const answersChosen = {};
+    for (const question of lesson.knowledge_test || []) {
+      const selected = document.querySelector(`input[name="knowledge-${currentLesson}-${CSS.escape(question.id)}"]:checked`);
+      if (selected) answersChosen[question.id] = selected.value;
+    }
+    const programs = {};
+    for (const editor of document.querySelectorAll("#programming-task-list textarea")) {
+      programs[editor.dataset.taskId] = editor.value;
+    }
+    const lessonIndex = currentLesson;
+    const button = $("#submit-lesson");
+    button.disabled = true;
+    status.textContent = "Abgabe wird ausgewertet …";
+    status.className = "muted";
+    try {
+      const result = await api("/api/learning/submission", {
+        method: "POST",
+        body: JSON.stringify({ topic: content.topic, lesson_index: lessonIndex, answers: answersChosen, programs }),
+      });
+      const key = String(lessonIndex);
+      knowledgeTests[key] = result.knowledge_test;
+      programmingResults[key] = { ...(programmingResults[key] || {}), ...result.programming_tasks };
+      if (lessonIndex === currentLesson) {
+        renderKnowledgeTest(lesson);
+        renderProgrammingTasks(lesson);
+        renderLessonAssessment(lesson);
+        status.textContent = `Versuch ${result.attempt.attempt}: ${result.attempt.score} von ${result.attempt.max_score} Punkten – ${STATUS_TEXT[result.attempt.status]}`;
+        status.className = result.attempt.status === "passed" ? "success-text" : "error-text";
+      }
+      loadAttempts(lessonIndex);
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = "error-text";
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function persistProgress() {
@@ -378,6 +671,8 @@
   $("#lesson-answer").addEventListener("input", queueProgressSave);
   $("#lesson-finish").addEventListener("click", toggleCompleted);
   $("#check-answer").addEventListener("click", checkAnswer);
+  $("#check-knowledge-test").addEventListener("click", checkKnowledgeTest);
+  $("#submit-lesson").addEventListener("click", submitLesson);
   $("#previous-lesson").addEventListener("click", () => selectLesson(currentLesson - 1));
   $("#next-lesson").addEventListener("click", () => {
     if (currentLesson < content.lessons.length - 1) selectLesson(currentLesson + 1);
